@@ -29,8 +29,10 @@ pub const DEFAULT_QUERY_LONG: &str = "lk:{note}";
 /// without an order directive. Drives the "Backlinks" title and the
 /// breadcrumb's blank-query condition, so every synonym reads as the default.
 pub fn is_default_query(query: &str) -> bool {
-    let expanded =
-        kimun_core::expand_bare_note_prefixes(&kimun_core::strip_order_directive(query), VAR_NOTE);
+    let expanded = kimun_core::toolkit::expand_bare_note_prefixes(
+        &kimun_core::strip_order_directive(query),
+        VAR_NOTE,
+    );
     expanded == DEFAULT_QUERY || expanded == DEFAULT_QUERY_LONG
 }
 
@@ -454,7 +456,7 @@ mod tests {
             .await
             .unwrap();
         // The index learns the wiki layout when the vault opens.
-        let vault = kimun_core::NoteVault::new(kimun_core::VaultConfig::new(
+        let vault = kimun_core::NoteVault::new(crate::test_support::vault_config(
             first.workspace_path().clone(),
         ))
         .await

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use kimun_core::note::scan::LinkSpanKind;
+use kimun_core::toolkit::scan::LinkSpanKind;
 use kimun_core::{NoteVault, nfs::VaultPath};
 
 use crate::logic::nav::{DrawerView, HeadingTarget};
@@ -82,10 +82,16 @@ pub enum AppMessage {
         /// The note's recomputed title (first body line) from the save, so the
         /// sidebar row can be retitled. `None` when the save failed.
         title: Option<String>,
-        /// Why the save failed, `None` on success (the TUI ignores it; a
-        /// frontend may flash it).
+        /// Why the save failed, `None` on success. Also set for a conflict:
+        /// check `conflict` first.
         error: Option<String>,
+        /// The checked save refused (ADR 0091): the note changed on disk or
+        /// is gone. `None` when it wrote or failed for another reason.
+        conflict: Option<crate::logic::session::SaveConflict>,
     },
+    /// The person's answer in the save-conflict dialog (ADR 0091): the
+    /// editor runs it on the open note's conflict.
+    ResolveConflict(crate::logic::session::ConflictChoice),
     /// Open a note (or directory) — `emphasis` carries the originating
     /// query's needles when the open comes from a query result, so the
     /// editor lights up the matched spans. Use

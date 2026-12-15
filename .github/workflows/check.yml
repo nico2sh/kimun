@@ -60,7 +60,7 @@ jobs:
   gate:
     name: Checks pass
     if: always()
-    needs: [changes, release-pr, test, check]
+    needs: [changes, release-pr, test, check, public-api]
     runs-on: ubuntu-24.04
     steps:
       - name: Make sure that no job failed
@@ -217,6 +217,12 @@ jobs:
         if: matrix.lint
         run: python3 .github/scripts/check-host-fs.py
 
+      # Core runs on any executor (design/adr/0092): tokio and sqlx must not be
+      # normal dependencies of kimun_core. Tokio may stay a dev-dependency.
+      - name: Core has no tokio or sqlx dependency
+        if: matrix.lint
+        run: bash .github/scripts/check-core-deps.sh
+
       # ADRs, specs and plans live in design/, never in the user docs site
       # (CLAUDE.md, "Design records"). Its tests run with the release-notes
       # script tests below.
@@ -304,11 +310,26 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --workspace
 
+      # The toolkit feature is off by default and the TUI and the GUI turn it on,
+      # so a workspace build never compiles core without it. Cargo unifies
+      # features across the workspace, so these select core alone. They prove
+      # that the stable tier builds, lints and tests clean without the toolkit
+      # (design/adr/0093).
+      - name: Clippy for core without the toolkit
+        if: matrix.lint
+        run: cargo clippy -p kimun_core --no-default-features --all-targets -- -D warnings
+
+      - name: Core tests without the toolkit
+        if: matrix.lint
+        run: cargo test -p kimun_core --no-default-features
+
       # The optional embeddings feature adds no code to a release build, so
       # nothing above compiles it. Linux only: the code has no OS-specific part.
-      - name: Core tests with embeddings
+      # The toolkit is on here too, because nextest skips doctests and the
+      # doctests of the toolkit items run only when the feature is on.
+      - name: Core tests with embeddings and the toolkit
         if: matrix.lint
-        run: cargo test -p kimun_core --features embeddings
+        run: cargo test -p kimun_core --features embeddings,toolkit
 
       # The terminal app's embeddings code (the agent's search, the evaluation
       # runner) compiles only with the feature, so clippy checks it here.
@@ -330,6 +351,45 @@ jobs:
       # the run costs a couple of minutes and states the whole problem once.
       - name: Run tests
         run: cargo nextest run --workspace --no-fail-fast --profile ci
+
+  # The stable API of kimun_core is a promise (design/adr/0093), so its list of
+  # public items is a file in the repo, and a change to it is a visible diff in
+  # the PR. Listing the items needs rustdoc's JSON output, which only nightly
+  # has. The nightly and the tool are pinned: a newer one can print the list
+  # differently and fail a PR that changed nothing. Core alone and no features:
+  # the workspace build turns the toolkit on. A dependency update in Cargo.lock
+  # can change the paths in the snapshot (for example `serde_core::ser::Serialize`
+  # in place of `serde::ser::Serialize`). The fix is to regenerate the file.
+  public-api:
+    name: Core public API snapshot
+    needs: changes
+    if: ${{ needs.changes.outputs.code == 'true' && !startsWith(github.head_ref, 'release-plz-') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-21
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: public-api
+
+      - name: Install cargo-public-api
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-public-api@0.53.0
+
+      - name: Compare with core/public-api.txt
+        run: |
+          cargo +nightly-2026-11-21 public-api -p kimun_core --no-default-features -ss > "$RUNNER_TEMP/public-api.txt"
+          if ! diff -u core/public-api.txt "$RUNNER_TEMP/public-api.txt"; then
+            echo "::error::The public API of kimun_core changed. If the change is wanted, run 'cargo +nightly-2026-11-21 public-api -p kimun_core --no-default-features -ss > core/public-api.txt' and commit the new snapshot."
+            exit 1
+          fi
 
   # Release targets with no corresponding entry in the `test` matrix. macOS ARM
   # and Windows used to be checked here; they run the full suite now, which

@@ -19,7 +19,7 @@ const NOTE_EXTENSION: &str = ".md";
 /// leaves wildcards and other non-path characters intact, so search patterns
 /// (e.g. `proj*`) keep their meaning. Use it only for building match patterns,
 /// never for constructing real vault paths.
-pub fn with_note_extension<S: AsRef<str>>(name: S) -> String {
+pub(crate) fn with_note_extension<S: AsRef<str>>(name: S) -> String {
     let name = name.as_ref();
     if name.ends_with(NOTE_EXTENSION) {
         name.to_string()
@@ -176,7 +176,7 @@ impl VaultPath {
 
     /// Builds a sanitized note path from `path`, ensuring it ends with the note
     /// extension. A trailing separator is dropped before the extension is added,
-    /// so `notes/` becomes `notes.md`. Unlike [`with_note_extension`], the rest
+    /// so `notes/` becomes `notes.md`. Unlike `with_note_extension`, the rest
     /// of the string is sanitized through [`VaultPath::new`], so this is the
     /// correct constructor for real note paths (not search patterns).
     ///
@@ -274,6 +274,23 @@ impl VaultPath {
         } else {
             name
         }
+    }
+
+    /// The path of a conflict copy: `todo.md` becomes `todo-conflict.md`, in
+    /// the same folder. For a taken name, pass the result to
+    /// `NoteVault::create_note_avoiding_conflicts`.
+    ///
+    /// ```
+    /// use kimun_core::nfs::VaultPath;
+    /// assert_eq!(
+    ///     VaultPath::new("/notes/todo.md").conflict_copy().to_string(),
+    ///     "/notes/todo-conflict.md"
+    /// );
+    /// ```
+    pub fn conflict_copy(&self) -> VaultPath {
+        let (parent, _) = self.get_parent_path();
+        let name = VaultPath::note_path_from(format!("{}-conflict", self.get_clean_name()));
+        parent.append(&name)
     }
 
     /// Returns the full vault path as a string with the note extension stripped.
@@ -377,6 +394,7 @@ impl VaultPath {
 
     /// Whether [`Self::get_name`] is `name`, without building the flattened
     /// path when the last component is a name (flattening keeps it last).
+    #[cfg(any(test, feature = "toolkit"))]
     pub(crate) fn name_is(&self, name: &str) -> bool {
         match self.slices.last() {
             Some(VaultPathSlice::PathSlice(last)) => last == name,

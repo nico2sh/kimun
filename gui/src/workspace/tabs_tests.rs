@@ -610,6 +610,7 @@ fn autosave_completed_clears_the_dirty_state_of_the_group_that_saved(cx: &mut Te
             saved_revision: None,
             title: None,
             error: Some("disk full".into()),
+            conflict: None,
         },
         cx,
     );
@@ -624,6 +625,7 @@ fn autosave_completed_clears_the_dirty_state_of_the_group_that_saved(cx: &mut Te
             saved_revision: Some(revision),
             title: Some("alpha edited".into()),
             error: None,
+            conflict: None,
         },
         cx,
     );

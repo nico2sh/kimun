@@ -14,7 +14,7 @@ use std::time::Duration;
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 
-use kimun_core::note::scan::LinkSpanKind;
+use kimun_core::toolkit::scan::LinkSpanKind;
 
 use crate::logic::editor::claim::FollowTarget;
 use crate::logic::follow::{self, FollowOutcome};
@@ -354,7 +354,7 @@ mod tests {
     async fn meta() -> (DocMeta, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let vault = Arc::new(
-            NoteVault::new(kimun_core::VaultConfig::new(crate::test_support::sys(
+            NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
                 dir.path(),
             )))
             .await

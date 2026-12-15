@@ -5,13 +5,13 @@
 //! [`NoteFacets`], shared by every frontend.
 //!
 //! The lists and menus take a count function: how many pieces a facet gives
-//! in the current view ([`kimun_core::note::in_view_count`]). The GUI builds
-//! a map once per selection with [`kimun_core::note::in_view_counts`] and
+//! in the current view ([`kimun_core::toolkit::in_view_count`]). The GUI builds
+//! a map once per selection with [`kimun_core::toolkit::in_view_counts`] and
 //! passes a lookup into it. The tests pass `in_view_count` itself.
 
 use std::cmp::Reverse;
 
-use kimun_core::note::{Facet, FacetEntry, FacetKind, NoteFacets};
+use kimun_core::toolkit::{Facet, FacetEntry, FacetKind, NoteFacets};
 
 use super::text_match::match_ranges;
 
@@ -311,7 +311,7 @@ fn is_subsequence(query: &[char], label: &str) -> bool {
 mod tests {
     use super::*;
     use kimun_core::nfs::VaultPath;
-    use kimun_core::note::{in_view_count, note_facets};
+    use kimun_core::toolkit::{in_view_count, note_facets};
 
     fn facets(text: &str) -> NoteFacets {
         note_facets(text, &VaultPath::new("/n.md"))

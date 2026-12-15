@@ -93,7 +93,7 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_core::system::ImageCache;
+use kimun_core::toolkit::ImageCache;
 use kimun_notes::ask::locate;
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::preview::{split_ranges, wrap_ranges};
@@ -2498,8 +2498,12 @@ impl Workspace {
         self.restart_tick_unless_read_only_in(group);
         self.block_input_in(group, false, cx);
         let picker = self.picker.as_ref().and_then(|p| p.upgrade());
-        match flush_problem(&outcome) {
-            Some(problem) => {
+        let problem =
+            flush_problem(&outcome).map(|failure| self.problem_unless_conflict(group, failure, cx));
+        match problem {
+            // A save conflict: the modal asks, in the browser's place.
+            Some(None) => {}
+            Some(Some(problem)) => {
                 let note = self
                     .host_in(group)
                     .and_then(|h| h.note.clone())

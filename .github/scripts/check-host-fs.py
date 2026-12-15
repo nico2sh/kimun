@@ -53,6 +53,11 @@ CORE_ALLOWED = ("core/src/nfs/", "core/src/system/")
 # and no vault content, so it stays in the frontend (ADR-0056).
 GUI_EXEMPT = ("gui/src/bundle/",)
 
+# The terminal app replacing its own binaries (the self-updater and the desktop
+# app's terminal install): host-scoped, one frontend, and no vault content, so it
+# stays in the frontend (ADR-0093, amending ADR-0044).
+TUI_EXEMPT = ("tui/src/update/",)
+
 COMMENT = re.compile(r"^\s*//")
 
 # Inner attributes that make a whole file test code.
@@ -185,7 +190,7 @@ def main() -> int:
     # exemption is host work that does not touch vault content (CLAUDE.md, ADR-0056).
     tui = [
         hit
-        for root, skip in ((Path("tui/src"), ()), (Path("gui/src"), GUI_EXEMPT))
+        for root, skip in ((Path("tui/src"), TUI_EXEMPT), (Path("gui/src"), GUI_EXEMPT))
         for hit in offenders(root, TUI_PATTERN, skip=skip)
     ]
     if tui:

@@ -7,9 +7,7 @@ use crate::agent::prompt::LINT_AFTER_ACTIONS;
 use crate::agent::testing::{CANNED_ASK, Script, ScriptedLlm};
 use crate::agent::tools::{READ_TOOL, WRITE_CARD_TOOL};
 use kimun_core::nfs::VaultPath;
-use kimun_core::{
-    CatalogueEntry, Severity, SystemPath, VaultConfig, WikiDeclaration, WikiFinding, WikiRule,
-};
+use kimun_core::{CatalogueEntry, Severity, SystemPath, WikiDeclaration, WikiFinding, WikiRule};
 use serde_json::Value;
 use std::sync::Mutex;
 use tempfile::TempDir;
@@ -70,7 +68,7 @@ fn day(s: &str) -> NaiveDate {
 async fn vault_with(notes: &[(&str, &str)]) -> (TempDir, NoteVault) {
     let dir = TempDir::new().unwrap();
     let root = SystemPath::try_absolute(dir.path()).unwrap();
-    let vault = NoteVault::new(VaultConfig::new(root)).await.unwrap();
+    let vault = NoteVault::new(test_config(root)).await.unwrap();
     for (path, text) in notes {
         vault
             .create_note(&VaultPath::new(path), text)
@@ -2005,4 +2003,11 @@ async fn a_task_keeps_the_tools_over_the_chat_prompt_limit() {
     assert!(run.outcome.limits_hit.is_empty());
     assert!(run.outcome.text.ends_with("done"), "{}", run.outcome.text);
     assert!(!run.outcome.text.contains("This task stopped"));
+}
+
+/// A person-edited test vault config with its index inside the folder (these
+/// modules cannot name `crate::test_support`).
+fn test_config(root: kimun_core::SystemPath) -> kimun_core::VaultConfig {
+    let index = kimun_core::IndexFile::at(root.join("kimun.sqlite"));
+    kimun_core::VaultConfig::new(root, index, kimun_core::EditOrigin::Person)
 }

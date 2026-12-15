@@ -692,19 +692,13 @@ fn closing_a_tab_while_a_note_is_held_refuses_with_a_flash(cx: &mut TestAppConte
     drive(&rt, cx, |cx| started.idle(cx));
     assert_eq!(started.note_in(b, cx), Some(path("b.md")));
 
-    // Held: a file operation on another note runs.
+    // Held: a file operation on another note runs. A delete, because a
+    // rename or a move flushes every open note first.
     started.set_text_in(b, "beta edited", cx);
     let workspace = started.workspace.clone();
     cx.update_window(started.handle, |_, window, cx| {
         workspace.update(cx, |w, cx| {
-            w.request_file_op(
-                FileOpRequest::Rename {
-                    from: path("d.md"),
-                    to: path("e.md"),
-                },
-                window,
-                cx,
-            )
+            w.request_file_op(FileOpRequest::Delete(path("d.md")), window, cx)
         })
     })
     .unwrap();

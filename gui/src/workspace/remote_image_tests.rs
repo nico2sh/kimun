@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::test::{ClickOptions, TestWindowExt};
 use gpui_kit::{AppContext as _, Entity, MouseButton, TestAppContext, point, px};
 use kimun_core::nfs::VaultPath;
-use kimun_core::system::{ImageCache, SystemPath};
+use kimun_core::system::SystemPath;
+use kimun_core::toolkit::ImageCache;
 use tokio::runtime::Runtime;
 
 use super::row_menu_tests::in_workspace::{menu_labels, pick};

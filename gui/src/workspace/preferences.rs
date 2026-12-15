@@ -1064,9 +1064,10 @@ impl PreferencesView {
             }
             // The vault moved under the draft: indexed first, then written
             // and entered again (the vault-path reindex flow).
-            Ok(SavePlan::NeedsReindex { workspace, cache }) => {
-                self.save_after_reindex(model, theme, workspace, cache, window, cx)
-            }
+            Ok(SavePlan::NeedsReindex {
+                workspace,
+                cache_dir,
+            }) => self.save_after_reindex(model, theme, workspace, cache_dir, window, cx),
             Ok(SavePlan::SaveOnly) => {
                 let indexed = !after.needs_indexing();
                 self.write_save(model, indexed, theme, reopen, window, cx)

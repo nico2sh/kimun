@@ -26,7 +26,7 @@
 //!
 //! **List items are the editor's.** An ordinary line that opens a list item
 //! (the editor's `list_sigil_end`, which follows the core rule
-//! `kimun_core::note::scan::line_list_marker`, ADR 0085: indent, then `-`,
+//! `kimun_core::toolkit::scan::line_list_marker`, ADR 0085: indent, then `-`,
 //! `*`, `+` or 1 to 9 digits and `.` or `)`, then a space, a tab or the line
 //! end, with the gap up to the content column) carries a [`ListItem`]: its marker, its nesting
 //! depth and the byte length of that prefix. The text keeps the prefix (the

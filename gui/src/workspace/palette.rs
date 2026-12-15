@@ -578,15 +578,16 @@ impl Workspace {
             .settings
             .as_ref()
             .and_then(|s| prefs::reindex_target(&s.read().unwrap_or_else(|e| e.into_inner())));
-        let Some((workspace, cache)) = target else {
+        let Some((workspace, cache_dir)) = target else {
             self.flash(NO_WORKSPACE, cx);
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
-            let result = match tokio::spawn(wiki_settings::setup_defaults(workspace, cache)).await {
-                Ok(result) => result,
-                Err(e) => Err(e.to_string()),
-            };
+            let result =
+                match tokio::spawn(wiki_settings::setup_defaults(workspace, cache_dir)).await {
+                    Ok(result) => result,
+                    Err(e) => Err(e.to_string()),
+                };
             this.update(cx, |workspace, cx| {
                 // The GUI has no file watcher: FILES learns of the new
                 // folders only here.

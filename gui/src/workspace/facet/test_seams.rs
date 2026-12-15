@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, Entity, FocusHandle, Pixels, SharedString};
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 
 use super::keys::Stop;
 use super::{FacetView, ListKind};

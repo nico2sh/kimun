@@ -9,7 +9,7 @@ use tempfile::TempDir;
 async fn empty_vault() -> (TempDir, NoteVault) {
     let dir = TempDir::new().unwrap();
     let ws = crate::system::sys(dir.path());
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }
@@ -237,9 +237,10 @@ async fn init_with_dot_relative_folders_protects_the_sources() {
     let source = VaultPath::new("/raw").append(&VaultPath::note_path_from("a"));
     vault.create_note(&source, "source text").await.unwrap();
 
-    let protected = NoteVault::new(
-        VaultConfig::new(crate::system::sys(dir.path())).with_protected_sources(true),
-    )
+    let protected = NoteVault::new(VaultConfig {
+        origin: crate::EditOrigin::Automated,
+        ..VaultConfig::for_test(crate::system::sys(dir.path()))
+    })
     .await
     .unwrap();
     assert!(matches!(

@@ -228,6 +228,9 @@ impl App {
     }
 }
 
+/// Swap the screen. No question is asked here: the `OpenScreen` and
+/// `WorkspaceSwitched` arms ask the screen's `before_leave` first. A vault
+/// conflict calls this directly, because the vault is already gone then.
 async fn switch_screen(app: &mut App, tx: &AppTx, new_screen: ScreenEvent) {
     app.current_screen.on_exit(tx).await;
 
@@ -491,7 +494,8 @@ fn spawn_update_check(app: &App, tx: AppTx) {
 ///   iteration and reach the new screen. Filtering stale results is the job
 ///   of the addressed event families (`OverlayData`, `Ask`) and per-event
 ///   guards, not of this loop.
-/// - `Quit` runs the current screen's `on_exit` before returning.
+/// - `Quit` asks the current screen's `before_leave`, then runs its
+///   `on_exit` before returning; a screen that says no keeps the loop going.
 ///
 /// Generic over the terminal backend and fed by an **Input source**, so it
 /// runs headless in tests (`tests/app_loop_test.rs`).
@@ -527,8 +531,14 @@ where
         loop {
             match event {
                 AppEvent::Message(AppMessage::Quit) => {
-                    app.current_screen.on_exit(&tx).await;
-                    return Ok(());
+                    // The screen may stop a quit (a save conflict asks
+                    // first). With the input gone nobody can answer, so the
+                    // quit goes ahead: the editor's `on_exit` then keeps both,
+                    // and the typing lands in the conflict copy.
+                    if events.input_closed() || app.current_screen.before_leave(&tx).await {
+                        app.current_screen.on_exit(&tx).await;
+                        return Ok(());
+                    }
                 }
                 AppEvent::Message(AppMessage::Redraw) => {
                     // No-op: top-of-loop draw already happened (or is about to).
@@ -621,12 +631,19 @@ where
     }
 }
 
-async fn handle_app_message(msg: AppMessage, app: &mut App, tx: &AppTx) -> io::Result<()> {
+pub(crate) async fn handle_app_message(
+    msg: AppMessage,
+    app: &mut App,
+    tx: &AppTx,
+) -> io::Result<()> {
     use crate::logic::startup::{IndexOutcome, VaultStatus};
     match msg {
         AppMessage::Redraw => {}
         AppMessage::OpenScreen(screen) => {
-            switch_screen(app, tx, screen).await;
+            // The screen may stop the switch (a save conflict asks first).
+            if app.current_screen.before_leave(tx).await {
+                switch_screen(app, tx, screen).await;
+            }
         }
         AppMessage::ParkFlash(msg) => app.parked_flashes.push(msg),
         AppMessage::OpenPath { path, emphasis } => {
@@ -719,12 +736,20 @@ async fn handle_app_message(msg: AppMessage, app: &mut App, tx: &AppTx) -> io::R
             }
         }
         AppMessage::WorkspaceSwitched(name) => {
+            // Asked before anything changes, so a stopped switch leaves the
+            // settings and the vault as they were.
+            if !app.current_screen.before_leave(tx).await {
+                return Ok(());
+            }
             {
+                // Through the registry helper: the file is read again, so a
+                // workspace another kimün added meanwhile is kept. A
+                // failure changes nothing in memory, so the same vault
+                // opens again.
                 let mut s = app.settings.write().expect("settings lock poisoned");
-                if let Some(ref mut wc) = s.workspace_config {
-                    wc.global.current_workspace = name;
+                if let Err(e) = s.switch_workspace(&name) {
+                    tracing::warn!("could not switch to workspace '{name}': {e}");
                 }
-                s.save_to_disk().ok();
             }
             app.vault = crate::logic::startup::open_vault(&app.settings).await;
             app.vault_status = VaultStatus::default();
@@ -826,8 +851,8 @@ mod tests {
     #[tokio::test]
     async fn the_key_warning_waits_for_a_screen_that_shows_flashes() {
         use crate::logic::message::ScreenEvent;
+        use kimun_core::NoteVault;
         use kimun_core::nfs::VaultPath;
-        use kimun_core::{NoteVault, VaultConfig};
 
         let settings = Arc::new(RwLock::new(AppSettings::default()));
         let mut app = App::from_settings(settings).await;
@@ -843,9 +868,11 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let vault = Arc::new(
-            NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-                .await
-                .unwrap(),
+            NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+                dir.path(),
+            )))
+            .await
+            .unwrap(),
         );
         super::switch_screen(
             &mut app,
@@ -857,6 +884,105 @@ mod tests {
             app.parked_flashes.is_empty(),
             "the editor shows flashes, so the one-shot is delivered and gone"
         );
+    }
+
+    /// An app on an editor over `n.md` with "x" typed and "outside" written
+    /// to the note by another program, so its next save refuses.
+    async fn app_on_a_conflict(
+        scratch: &tempfile::TempDir,
+    ) -> (
+        App,
+        Arc<kimun_core::NoteVault>,
+        crate::logic::message::AppTx,
+        tokio::sync::mpsc::UnboundedReceiver<crate::logic::message::AppMessage>,
+    ) {
+        use crate::logic::message::ScreenEvent;
+        use kimun_core::nfs::VaultPath;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+
+        let mut app = app_with_history(&[], scratch).await;
+        let vault = app.vault.clone().expect("the vault opens");
+        let note = VaultPath::new("n.md");
+        vault.create_note(&note, "hi").await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        super::switch_screen(
+            &mut app,
+            &tx,
+            ScreenEvent::OpenEditor(vault.clone(), note.clone()),
+        )
+        .await;
+        assert_eq!(app.current_screen.get_kind(), ScreenKind::Editor);
+        app.current_screen.handle_input(
+            &crate::components::events::InputEvent::Key(KeyEvent::from(KeyCode::Char('x'))),
+            &tx,
+        );
+        vault.save_note(&note, "outside").await.unwrap();
+        (app, vault, tx, rx)
+    }
+
+    /// The typing is still in the editor: Overwrite writes it.
+    async fn assert_typing_kept(
+        app: &mut App,
+        vault: &kimun_core::NoteVault,
+        tx: &crate::logic::message::AppTx,
+    ) {
+        use crate::logic::message::AppMessage;
+        use crate::logic::session::ConflictChoice;
+        use kimun_core::nfs::VaultPath;
+        let note = VaultPath::new("n.md");
+        assert_eq!(vault.get_note_text(&note).await.unwrap(), "outside");
+        app.current_screen
+            .handle_app_message(AppMessage::ResolveConflict(ConflictChoice::Overwrite), tx)
+            .await;
+        assert_eq!(vault.get_note_text(&note).await.unwrap(), "xhi");
+    }
+
+    #[tokio::test]
+    async fn a_conflict_stops_leaving_for_preferences() {
+        use crate::logic::message::{AppMessage, ScreenEvent};
+        let scratch = tempfile::TempDir::new().unwrap();
+        let (mut app, vault, tx, _rx) = app_on_a_conflict(&scratch).await;
+        super::handle_app_message(
+            AppMessage::OpenScreen(ScreenEvent::OpenPreferences),
+            &mut app,
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.current_screen.get_kind(), ScreenKind::Editor);
+        assert_typing_kept(&mut app, &vault, &tx).await;
+        // Resolved: leaving goes ahead.
+        super::handle_app_message(
+            AppMessage::OpenScreen(ScreenEvent::OpenPreferences),
+            &mut app,
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.current_screen.get_kind(), ScreenKind::Preferences);
+    }
+
+    /// The workspace switch asks before it changes anything: a stopped
+    /// switch keeps the vault and sends no screen change.
+    #[tokio::test]
+    async fn a_conflict_stops_a_workspace_switch_before_it_changes_anything() {
+        use crate::logic::message::AppMessage;
+        let scratch = tempfile::TempDir::new().unwrap();
+        let (mut app, vault, tx, mut rx) = app_on_a_conflict(&scratch).await;
+        let before = app.vault.clone().unwrap();
+        while rx.try_recv().is_ok() {}
+        super::handle_app_message(AppMessage::WorkspaceSwitched("ws".into()), &mut app, &tx)
+            .await
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&before, app.vault.as_ref().unwrap()),
+            "the vault is not reopened"
+        );
+        while let Ok(m) = rx.try_recv() {
+            assert!(!matches!(m, AppMessage::OpenScreen(_)), "got {m:?}");
+        }
+        assert_eq!(app.current_screen.get_kind(), ScreenKind::Editor);
+        assert_typing_kept(&mut app, &vault, &tx).await;
     }
 
     /// An app whose current workspace's history is `history`, newest first,
@@ -1001,7 +1127,7 @@ mod tests {
     /// so there are bytes to compare, plus a hand-written comment: any
     /// rewrite drops it, even one of unchanged settings.
     fn saved_config(app: &App, scratch: &tempfile::TempDir) -> (std::path::PathBuf, Vec<u8>) {
-        app.settings.read().unwrap().save_to_disk().unwrap();
+        app.settings.write().unwrap().save_to_disk().unwrap();
         let path = scratch.path().join("config.toml");
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.extend_from_slice(b"\n# hand edit\n");
@@ -1243,17 +1369,26 @@ mod tests {
         assert_eq!(app.vault_status, crate::logic::startup::VaultStatus::Ready);
     }
 
-    /// A Save that moves the workspace onto a case-clashing folder reindexes
-    /// it, hits the conflict, and must keep what the user entered: the
-    /// workspace still points at the new folder in memory, and the settings
-    /// file is not rewritten (the save waits for a clean index).
+    /// Preferences over the app's settings, moving workspace "ws" to
+    /// `folder`: the index pass of the new folder starts.
+    fn move_in_preferences(
+        app: &mut App,
+        folder: &std::path::Path,
+        tx: &crate::logic::message::AppTx,
+    ) {
+        let mut screen =
+            crate::app_screen::preferences::PreferencesScreen::new(app.settings.clone());
+        screen.choose_folder("ws", folder.to_path_buf(), tx);
+        app.current_screen = Box::new(screen);
+    }
+
+    /// A move of the workspace onto a case-clashing folder indexes it, finds
+    /// the clash, and writes nothing. The open vault stays open: the clash
+    /// is in a folder the app has not entered.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_save_that_hits_a_conflict_keeps_the_entered_workspace() {
-        use crate::logic::message::{AppMessage, ScreenEvent};
-        use crate::logic::startup::IndexOutcome;
-        use crate::test_support::key_event;
-        use ratatui::crossterm::event::KeyCode;
+    async fn a_move_onto_a_clashing_folder_keeps_the_open_vault() {
+        use crate::logic::message::AppMessage;
 
         let scratch = tempfile::TempDir::new().unwrap();
         let clash = tempfile::TempDir::new().unwrap();
@@ -1262,47 +1397,27 @@ mod tests {
 
         let mut app = app_with_history(&[], &scratch).await;
         let (path, before) = saved_config(&app, &scratch);
+        let entered = workspace_path_of(&app);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        super::switch_screen(&mut app, &tx, ScreenEvent::OpenPreferences).await;
+        move_in_preferences(&mut app, clash.path(), &tx);
 
-        app.settings
-            .write()
-            .unwrap()
-            .set_workspace_path("ws", clash.path().to_path_buf());
-        let moved = workspace_path_of(&app);
-        app.current_screen
-            .handle_input(&key_event(KeyCode::Esc), &tx);
-        app.current_screen
-            .handle_input(&key_event(KeyCode::Enter), &tx);
-
-        // Run the loop's half until the reindex outcome has been handled.
+        // Run the loop's half until the index outcome has been handled.
         loop {
             let msg = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
                 .await
-                .expect("timed out waiting for the reindex outcome")
+                .expect("timed out waiting for the index outcome")
                 .expect("channel closed");
             let done = matches!(msg, AppMessage::VaultIndexed(_));
-            if let AppMessage::VaultIndexed(ref outcome) = msg {
-                assert!(
-                    matches!(outcome, IndexOutcome::Conflict(_)),
-                    "expected a conflict, got {outcome:?}"
-                );
-            }
             super::handle_app_message(msg, &mut app, &tx).await.unwrap();
             if done {
                 break;
             }
         }
 
-        assert_eq!(workspace_path_of(&app), moved, "the entered path stays");
-        assert_eq!(
-            app.settings.read().unwrap().current_workspace_name(),
-            Some("ws".to_string()),
-            "the workspace is not cleared"
-        );
+        assert_eq!(workspace_path_of(&app), entered, "the folder stays");
         assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was saved");
-        assert!(app.vault.is_none());
-        assert!(app.vault_status.is_conflicted());
+        assert!(app.vault.is_some(), "the open vault stays open");
+        assert!(!app.vault_status.is_conflicted());
         assert_eq!(app.current_screen.get_kind(), ScreenKind::Preferences);
     }
 
@@ -1363,39 +1478,30 @@ mod tests {
             .await;
     }
 
-    /// A Save that moves the workspace reindexes it; the clean pass must
-    /// reach Preferences through the app, or the Save never finishes.
+    /// A move of the workspace indexes the new folder; the clean pass must
+    /// reach Preferences through the app, or the move is never written.
     #[tokio::test]
-    async fn a_done_pass_is_forwarded_to_preferences_during_a_save() {
-        use crate::logic::message::{AppMessage, ScreenEvent};
-        use crate::test_support::key_event;
-        use ratatui::crossterm::event::KeyCode;
+    async fn a_done_pass_is_forwarded_to_preferences_during_a_move() {
+        use crate::logic::message::AppMessage;
 
         let scratch = tempfile::TempDir::new().unwrap();
         let other = tempfile::TempDir::new().unwrap();
         std::fs::write(other.path().join("note.md"), "a").unwrap();
 
         let mut app = app_with_history(&[], &scratch).await;
+        saved_config(&app, &scratch);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        super::switch_screen(&mut app, &tx, ScreenEvent::OpenPreferences).await;
-        app.settings
-            .write()
-            .unwrap()
-            .set_workspace_path("ws", other.path().to_path_buf());
-        app.current_screen
-            .handle_input(&key_event(KeyCode::Esc), &tx);
-        app.current_screen
-            .handle_input(&key_event(KeyCode::Enter), &tx);
+        move_in_preferences(&mut app, other.path(), &tx);
 
         // The loop's half: feed messages to the app until the screen reports
-        // the Save finished.
+        // the move written.
         // One deadline for the whole wait: progress ticks keep arriving, so a
         // per-message timeout would never fire if the outcome were dropped.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let msg = tokio::time::timeout_at(deadline, rx.recv())
                 .await
-                .expect("timed out: Preferences never finished the Save")
+                .expect("timed out: Preferences never wrote the move")
                 .expect("channel closed");
             let saved = matches!(msg, AppMessage::PreferencesSaved);
             if let AppMessage::VaultIndexed(ref o) = msg {
@@ -1409,6 +1515,10 @@ mod tests {
             }
             super::handle_app_message(msg, &mut app, &tx).await.unwrap();
         }
+        assert_eq!(
+            workspace_path_of(&app).map(|p| p.into_path_buf()),
+            Some(other.path().canonicalize().unwrap())
+        );
     }
 
     /// When `auto` chose Backspace the stranded action is kimün's own

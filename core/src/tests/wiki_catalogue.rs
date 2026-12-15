@@ -15,7 +15,7 @@ async fn vault_with(declared: bool) -> (TempDir, NoteVault) {
             WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
         write_wiki_declaration(&ws, &declaration).await.unwrap();
     }
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }
@@ -80,7 +80,7 @@ async fn catalogue_lists_nested_pages_and_leaves_out_nested_log_and_schema() {
     declaration.log = "/wiki/meta/log.md".to_string();
     declaration.schema = "/wiki/meta/schema.md".to_string();
     write_wiki_declaration(&ws, &declaration).await.unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     let d = vault.wiki_declaration().await.unwrap().unwrap();
     add(&vault, &d.log_path().to_string(), "# Log\n").await;

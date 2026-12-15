@@ -13,7 +13,9 @@
 
 use std::path::{Path, PathBuf};
 
-use kimun_core::system::{self, SwapContent, SystemPath};
+use kimun_core::system::{self, SystemPath};
+
+use super::file_swap::{self, SwapContent};
 
 use super::channel::{marker_path, read_marker, write_desktop_marker};
 use super::terminal_app::{ProcessProbe, VersionProbe, parse_version_output};
@@ -154,7 +156,7 @@ pub(crate) fn install_owned_with(
             (target.as_path(), content)
         })
         .collect();
-    let swap = system::swap_files(&swap_entries).map_err(|e| e.to_string())?;
+    let swap = file_swap::swap_files(&swap_entries).map_err(|e| e.to_string())?;
 
     if let Err(e) = write_desktop_marker(config_dir, &marker_dir, desktop_version) {
         // The marker write is atomic: the old marker is still there.
@@ -319,7 +321,7 @@ mod tests {
     }
 
     fn kimun() -> String {
-        kimun_core::system::exe_name_for(kimun_core::system::HOST, "kimun")
+        crate::update::platform::exe_name_for(kimun_core::system::HOST, "kimun")
     }
 
     /// A temp root with `install/` (the desktop app's folder) and `config/`.

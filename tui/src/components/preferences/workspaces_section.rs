@@ -130,6 +130,12 @@ impl WorkspacesSection {
         self.error = Some(msg);
     }
 
+    /// The message the section shows.
+    #[cfg(test)]
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     // ---- private helpers ----
 
     fn move_up(&mut self) {
@@ -390,7 +396,8 @@ impl Component for WorkspacesSection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::workspace_config::{GlobalConfig, WorkspaceConfig, WorkspaceEntry};
+    use crate::settings::workspace_config::{WorkspaceConfig, WorkspaceEntry};
+    use kimun_core::workspace::WorkspaceRegistry;
     use ratatui::crossterm::event::{KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
     use std::collections::BTreeMap;
 
@@ -401,7 +408,6 @@ mod tests {
                 name.to_string(),
                 WorkspaceEntry {
                     path: PathBuf::from(path),
-                    last_paths: vec![],
                     created: chrono::Utc::now(),
                     quick_note_path: None,
                     inbox_path: None,
@@ -412,12 +418,8 @@ mod tests {
         }
         let mut settings = AppSettings::default();
         settings.workspace_config = Some(WorkspaceConfig {
-            global: GlobalConfig {
-                current_workspace: current.to_string(),
-                update_check: true,
-                mouse: true,
-            },
-            workspaces: ws_map,
+            registry: WorkspaceRegistry::from_parts(current.to_string(), ws_map),
+            ..WorkspaceConfig::new_empty()
         });
         settings
     }

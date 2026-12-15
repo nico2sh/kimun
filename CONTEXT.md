@@ -7,11 +7,15 @@ Domain language for kimün — a note-taking app split into **core** (file ops, 
 ### Vault and workspace
 
 **Workspace**:
-A named config entry pointing at a directory of notes — the TUI's unit of "which notes am I working in". Stored in the global config with a current-workspace pointer; the name must be a valid filename. Configuration, not content: deleting a workspace entry never touches the notes on disk.
-_Avoid_: vault (that is core's view of the opened directory), profile.
+A named entry in the configuration that points at a directory of notes, with that directory's inbox, quick-note folder and the key its **Index file** is named after. It is core's unit of "which notes am I working in", so every frontend opens the same notes the same way. Opening a workspace gives a **Vault**. The list of workspaces lives in the **Workspace registry**. Configuration, not content: deleting a workspace entry never touches the notes on disk.
+_Avoid_: vault (that is the opened directory), profile.
+
+**Workspace registry**:
+The list of **Workspace** entries and the pointer to the current one. Core owns it as a plain value and enforces its rules, such as the name format and unique names. Core never reads or writes it to storage. Each app picks the file, the format and the place: kimün keeps it in `config.toml`, and another app can keep it anywhere. The cache directory, where every **Index file** lives, is not part of the registry. To open a workspace, each app passes the cache directory.
+_Avoid_: workspace configuration (that is a section of kimün's file), workspace list (that leaves out the current pointer).
 
 **Vault**:
-Core's view of a **Workspace**'s directory once opened — the notes, their index, and the file operations over them (`NoteVault`). The TUI selects a workspace; core opens its directory as a vault. One workspace ↔ one vault at a time.
+Core's view of a **Workspace**'s directory once opened — the notes, their index, and the file operations over them (`NoteVault`). A frontend picks a workspace, or a bare directory, and core opens it as a vault. One workspace ↔ one vault at a time.
 _Avoid_: workspace (the config entry that points here), folder/directory (the OS path, not the opened thing).
 
 **Vault conflict**:
@@ -686,11 +690,19 @@ _Avoid_: capture, import, download (a clip saves readable text, not the page fil
 ### Indexing
 
 **NoteIndex**:
-The one core module owning the searchable index of the vault — search, suggestions, backlinks, and the index's own lifecycle (schema versioning, self-heal on open). Its interface speaks in notes, queries, and **note links**; SQLite, sqlx, transactions, and schema migrations are implementation and never cross the interface. Atomicity is carried by composite operations (apply an **IndexDiff**; rename a note together with its rewritten backlinks) rather than by exposing transactions. Its own tests speak the same interface — an **IndexDiff** in, queries out; only the tests of the schema itself (versioning, self-heal, query plans) see SQLite.
+The one core module owning the searchable index of the vault — search, suggestions, backlinks, and the index's own lifecycle (schema versioning, self-heal on open). Its interface speaks in notes, queries, and **note links**; SQLite, rusqlite, the **Index pool**, transactions, and schema migrations are implementation and never cross the interface. Atomicity is carried by composite operations (apply an **IndexDiff**; rename a note together with its rewritten backlinks) rather than by exposing transactions. Its own tests speak the same interface — an **IndexDiff** in, queries out; only the tests of the schema itself (versioning, self-heal, query plans) see SQLite.
 _Avoid_: db, VaultDB, database (they name the implementation, not the role)
 
+**Toolkit**:
+The public module `kimun_core::toolkit`, behind the cargo feature `toolkit`. It holds what Kimün's own apps need to draw and edit note text, for example the line scanner, link spans, query coloring, the facet view and image embeds. It is not part of the stable API and can change in any release. The rest of the public API is the stable tier, the vault library. See `design/adr/0093-core-has-a-stable-tier-and-a-toolkit.md`.
+_Avoid_: internal API, frontend helpers, unstable module
+
+**Index pool**:
+The connections that an open **NoteIndex** holds to its **Index file**: one writer and four readers, a fixed size. The writer is behind a lock in core, so the writes of one process queue in Rust, and each write starts with `BEGIN IMMEDIATE`. The readers are query-only. The index stays in rollback journal mode. Closing the index waits for every borrowed connection and then closes all of them, so the file is free on return. See `design/adr/0092-core-runs-on-any-executor.md`.
+_Avoid_: connection pool, sqlx pool (the superseded implementation), db pool
+
 **Index file**:
-A workspace's index as an artifact on disk (`IndexFile`), as opposed to the open **NoteIndex** that reads it. It is not one file: SQLite keeps `-wal`/`-shm` siblings beside it whenever the index is open or was not closed cleanly, so moving or deleting the index means moving or deleting the set — all of it or none, never half. The naming rule (`<workspace>.kimuncache` in the cache directory) belongs to this type, so a workspace resolves to the same file from every caller. Moving one requires that no vault holds it open; on Windows the OS enforces that.
+A workspace's index as an artifact on disk (`IndexFile`), as opposed to the open **NoteIndex** that reads it. It is not one file: SQLite keeps a `-journal` sibling beside it during a write or after a crash (and `-wal`/`-shm` siblings for a file that an older build left in WAL mode), so moving or deleting the index means moving or deleting the set — all of it or none, never half. The naming rule (`<workspace>.kimuncache` in the cache directory) belongs to this type, so a workspace resolves to the same file from every caller. Moving one requires that no vault holds it open; on Windows the OS enforces that.
 _Avoid_: cache file, db file, sqlite file (they name the implementation), cache path (it is the artifact, not a path)
 
 **Index self-heal**:
@@ -816,8 +828,14 @@ The ways an outside agent reaches a **Vault**: the MCP server and the skills. Th
 _Avoid_: MCP (one channel of it), plugin, integration, RAG connector (RAG names one technique, and the connector does word search too).
 
 **Automated edit**:
-A note mutation performed through the CLI or the MCP server rather than the TUI editor. Automated edits produce a **backup**; interactive TUI edits do not (the editor carries its own version history).
+A note change made through a **Vault** opened with the *Automated* **edit origin**, such as by the CLI, the MCP server or a script. Automated edits produce a **backup**. A person's edits do not, because the editor keeps its own undo history.
 _Avoid_: programmatic write, headless edit
+
+**Edit origin**:
+Who makes the edits to an opened **Vault**. Every opening names it, because it decides the two rules that differ between the two kinds of editor. There is no default.
+- *Person*: a human edits through an app that shows the note, such as the TUI, the GUI or an nvim plugin. Edits take no **backup**, because the editor keeps its own undo history. Edits can change the wiki's protected sources, because the person is never bound.
+- *Automated*: a program makes the edits without a human looking at each one, such as the CLI, the MCP server or a script. Every edit that overwrites, replaces, deletes or rewrites links in a note takes a **backup** first. Edits cannot change an existing note, folder or attachment in the wiki's protected sources.
+_Avoid_: backup flag, protection flag (each names one consequence, not the fact), mode (taken by **Editing mode**).
 
 **Append**:
 Adding text to the end of a note, leaving existing content intact. The only additive write; never destructive.
@@ -825,6 +843,10 @@ Adding text to the end of a note, leaving existing content intact. The only addi
 **Overwrite**:
 Replacing a note's **entire** body with new content. Distinct from append (additive) and replace (partial).
 _Avoid_: write, save (too generic — they don't signal that the old body is discarded)
+
+**Note version**:
+The hash of a note's text, as the caller last read or saved it. A checked save takes the version that the caller holds. If the file on disk has another version, core refuses the save, because someone outside the app changed the note. Core makes the check and the write as one step.
+_Avoid_: modified time (a sync tool changes it without changing the text), revision (the editor's in-memory counter of edits).
 
 **Replace**:
 A targeted edit that swaps matched text for new text, leaving the rest of the note intact. Distinct from overwrite (whole body). One operation with two channels: interactive, through the **find bar**'s replace field, where the user sees every match before committing; and automated, through the CLI or MCP server, where an **automated edit** cannot see what it hit and so requires the match be unambiguous unless every occurrence is explicitly targeted.

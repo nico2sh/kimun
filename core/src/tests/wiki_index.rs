@@ -17,7 +17,7 @@ async fn declared_vault() -> (TempDir, NoteVault) {
     write_wiki_declaration(&ws, &WikiDeclaration::defaults())
         .await
         .unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }
@@ -168,7 +168,7 @@ async fn index_in_a_folder_with_no_pages_is_removed() {
 async fn index_without_a_declaration_is_refused() {
     let dir = TempDir::new().unwrap();
     let ws = crate::system::sys(dir.path());
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     assert!(matches!(
         vault.wiki_index().await,
@@ -213,7 +213,7 @@ async fn refresh_ignores_a_source() {
 async fn refresh_without_a_declaration_does_nothing() {
     let dir = TempDir::new().unwrap();
     let ws = crate::system::sys(dir.path());
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     vault
         .wiki_refresh_index(&[VaultPath::new("/wiki/page.md")])
@@ -298,7 +298,7 @@ async fn crlf_index_is_not_stale() {
 async fn init_writes_the_root_index() {
     let dir = TempDir::new().unwrap();
     let ws = crate::system::sys(dir.path());
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
 
     let report = vault.wiki_init(WikiInitOptions::default()).await.unwrap();
@@ -371,7 +371,7 @@ async fn index_line_escapes_brackets_and_joins_lines() {
 async fn init_backs_up_an_existing_index() {
     let dir = TempDir::new().unwrap();
     let ws = crate::system::sys(dir.path());
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     add(&vault, "/wiki/index.md", "# My own index\n").await;
     add(&vault, "/wiki/old/index.md", "# Another hand index\n").await;
@@ -648,9 +648,8 @@ async fn backed_up_vault() -> (TempDir, NoteVault) {
     write_wiki_declaration(&ws, &WikiDeclaration::defaults())
         .await
         .unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws).with_backup(true))
-        .await
-        .unwrap();
+    let mut vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
+    vault.backup = true;
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }

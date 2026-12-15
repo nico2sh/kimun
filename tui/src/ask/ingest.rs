@@ -454,13 +454,14 @@ async fn start_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kimun_core::VaultConfig;
 
     async fn vault() -> (tempfile::TempDir, NoteVault) {
         let dir = tempfile::TempDir::new().unwrap();
-        let vault = NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-            .await
-            .unwrap();
+        let vault = NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+            dir.path(),
+        )))
+        .await
+        .unwrap();
         vault.validate_and_init().await.unwrap();
         (dir, vault)
     }

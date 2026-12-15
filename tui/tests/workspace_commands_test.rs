@@ -72,9 +72,13 @@ async fn test_workspace_init_creates_new_workspace() {
         .expect("workspace_config should be set after init");
 
     assert!(
-        ws_config.workspaces.contains_key("myworkspace"),
+        ws_config.registry.contains("myworkspace"),
         "workspace 'myworkspace' should be in config; workspaces: {:?}",
-        ws_config.workspaces.keys().collect::<Vec<_>>()
+        ws_config
+            .registry
+            .entries()
+            .map(|(n, _)| n)
+            .collect::<Vec<_>>()
     );
 }
 
@@ -108,7 +112,7 @@ async fn test_workspace_init_first_workspace_defaults_to_default_name() {
     let settings = AppSettings::load_from_file(config_path).unwrap();
     let ws_config = settings.workspace_config.as_ref().unwrap();
     assert!(
-        ws_config.workspaces.contains_key("default"),
+        ws_config.registry.contains("default"),
         "should default to 'default' name for first workspace"
     );
 }
@@ -324,7 +328,8 @@ async fn test_workspace_use_switches_current() {
     let settings = AppSettings::load_from_file(config_path).unwrap();
     let ws_config = settings.workspace_config.as_ref().unwrap();
     assert_eq!(
-        ws_config.global.current_workspace, "ws2",
+        ws_config.registry.current_name_raw(),
+        "ws2",
         "current workspace should be 'ws2'"
     );
 }
@@ -409,11 +414,11 @@ async fn test_workspace_rename_succeeds() {
     let settings = AppSettings::load_from_file(config_path).unwrap();
     let ws_config = settings.workspace_config.as_ref().unwrap();
     assert!(
-        ws_config.workspaces.contains_key("newname"),
+        ws_config.registry.contains("newname"),
         "renamed workspace should exist under new name"
     );
     assert!(
-        !ws_config.workspaces.contains_key("oldname"),
+        !ws_config.registry.contains("oldname"),
         "old workspace name should no longer exist"
     );
 }
@@ -668,8 +673,8 @@ async fn test_workspace_rename_ignores_leftovers_under_the_new_name() {
 
     let settings = AppSettings::load_from_file(config_path.clone()).unwrap();
     let ws_config = settings.workspace_config.as_ref().unwrap();
-    assert!(ws_config.workspaces.contains_key("newname"));
-    assert!(!ws_config.workspaces.contains_key("oldname"));
+    assert!(ws_config.registry.contains("newname"));
+    assert!(!ws_config.registry.contains("oldname"));
     // The renamed workspace reads its own history, not the stranger's.
     let (_, after) = artifacts(&config_path, "newname");
     assert_eq!(after, history);
@@ -831,7 +836,7 @@ async fn test_workspace_remove_succeeds() {
     let settings = AppSettings::load_from_file(config_path).unwrap();
     let ws_config = settings.workspace_config.as_ref().unwrap();
     assert!(
-        !ws_config.workspaces.contains_key("ws2"),
+        !ws_config.registry.contains("ws2"),
         "removed workspace should no longer exist"
     );
 }
@@ -898,7 +903,7 @@ async fn test_workspace_remove_reports_what_it_could_not_delete() {
     assert!(result.is_ok(), "remove should not fail over a leftover");
     let settings = AppSettings::load_from_file(config_path).unwrap();
     let ws_config = settings.workspace_config.as_ref().unwrap();
-    assert!(!ws_config.workspaces.contains_key("doomed"));
+    assert!(!ws_config.registry.contains("doomed"));
     // And the undeletable file is still there, which is exactly what the user
     // now gets told about on stderr.
     assert!(history.exists(), "the stuck file is left in place");
@@ -930,7 +935,7 @@ async fn test_workspace_remove_deletes_the_index_sidecars() {
     .await
     .unwrap_or_else(|e| panic!("init of 'keep' should succeed: {e:?}"));
 
-    // `doomed` is registered through the same `add_workspace` the init command
+    // `doomed` is registered through the same registry helper the init command
     // calls — same entry, same minted file key — but its index is written below
     // as plain files instead of being opened as a database. What is under test
     // is that `remove` takes the whole index with it; opening a real one would
@@ -941,12 +946,8 @@ async fn test_workspace_remove_deletes_the_index_sidecars() {
     let mut settings =
         AppSettings::load_from_file(config_path.clone()).expect("settings should load");
     settings
-        .workspace_config
-        .as_mut()
-        .expect("'keep' must have created the workspace config")
-        .add_workspace("doomed".to_string(), doomed_dir.path().to_path_buf())
+        .update_registry(|r| r.add("doomed", doomed_dir.path().to_path_buf()))
         .expect("registering 'doomed' should succeed");
-    settings.save_to_disk().expect("config should save");
 
     let (doomed_index, _) = artifacts(&config_path, "doomed");
     let (kept_index, _) = artifacts(&config_path, "keep");
@@ -1052,4 +1053,37 @@ async fn test_workspace_reindex_succeeds() {
         "workspace reindex should succeed: {:?}",
         result
     );
+}
+
+/// The entry is written before the database is made. When the database
+/// fails, the error says the workspace is registered and how to build its
+/// index once the folder is fixed.
+#[tokio::test]
+async fn test_workspace_init_database_failure_says_the_workspace_is_registered() {
+    let config_dir = TempDir::new().unwrap();
+    let config_path = config_dir.path().join("config.toml");
+    let workspace_dir = TempDir::new().unwrap();
+    // A file where the cache folder goes: the index cannot be made in it.
+    std::fs::write(config_dir.path().join("blocker"), b"x").unwrap();
+    std::fs::write(&config_path, "cache_dir = \"blocker\"\n").unwrap();
+
+    let result = run_cli(
+        CliCommand::Workspace {
+            subcommand: WorkspaceSubcommand::Init {
+                name: Some("broken".to_string()),
+                path: workspace_dir.path().to_path_buf(),
+            },
+        },
+        Some(config_path.clone()),
+    )
+    .await;
+
+    let message = result.expect_err("the database cannot be made").to_string();
+    assert!(
+        message.contains("The workspace 'broken' is registered")
+            && message.contains("kimun workspace reindex --name broken"),
+        "{message}"
+    );
+    let settings = AppSettings::load_from_file(config_path).unwrap();
+    assert!(settings.registry().contains("broken"));
 }

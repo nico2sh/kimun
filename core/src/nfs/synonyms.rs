@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use crate::blocking_work::run_io;
 use crate::error::FSError;
 use crate::note::diacritics::remove_diacritics;
 use crate::system::SystemPath;
@@ -101,11 +102,15 @@ fn synonyms_path(workspace_path: &SystemPath) -> std::path::PathBuf {
 /// Reads the vault's synonyms. A missing file gives empty synonyms. A file
 /// that does not parse gives [`FSError::InvalidSearchFile`] naming the file.
 pub async fn read_synonyms(workspace_path: &SystemPath) -> Result<Synonyms, FSError> {
-    match tokio::fs::read_to_string(synonyms_path(workspace_path)).await {
-        Ok(body) => Synonyms::from_toml(&body),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Synonyms::default()),
-        Err(e) => Err(FSError::ReadFileError(e)),
-    }
+    let path = synonyms_path(workspace_path);
+    run_io("synonyms read", move || {
+        match std::fs::read_to_string(path) {
+            Ok(body) => Synonyms::from_toml(&body),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Synonyms::default()),
+            Err(e) => Err(FSError::ReadFileError(e)),
+        }
+    })
+    .await
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@
 //! that takes a `VaultPath` argument canonicalizes it on entry, so callers
 //! never need to normalize first.
 //!
-//! Every writer goes through [`edit`]: one in-process lock per pin file
+//! Every writer goes through `edit`: one in-process lock per pin file
 //! around the read-modify-write, and an atomic replace for the write
 //! itself, so neither two overlapping edits (a rename hook racing a
 //! toggle or a pin) nor a crash mid-write can lose or corrupt the list.
@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::blocking_work::run_io;
 use crate::error::FSError;
 use crate::nfs::VaultPath;
 use crate::system::{self, SystemPath};
@@ -31,7 +32,7 @@ use crate::system::{self, SystemPath};
 /// note has a one-digit shortcut, so a tenth is refused, never unreachable.
 pub const PINNED_NOTES_CAP: usize = 9;
 
-/// What [`toggle`] did.
+/// What `toggle` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinToggle {
     /// Appended; `position` is 0-based.
@@ -72,8 +73,8 @@ fn pinned_notes_path(workspace_path: &SystemPath) -> PathBuf {
 /// in this process — each `NoteVault` clone's toggle/unpin/move and the
 /// rename/delete hooks — serializes on the same lock. Cross-process writers
 /// are not covered, the same stance `NoteLocks` takes for note content.
-fn file_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+fn file_lock(path: &Path) -> Arc<async_lock::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<async_lock::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(Default::default);
     map.lock()
         .expect("pinned notes lock map poisoned")
@@ -94,17 +95,22 @@ fn file_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
 /// truncating here would make the next unrelated edit silently delete the
 /// entries past the cap. `NoteVault::list_pinned_notes` truncates for
 /// display instead.
-pub async fn read_pinned_notes(workspace_path: &SystemPath) -> Result<Vec<VaultPath>, FSError> {
+pub(crate) async fn read_pinned_notes(
+    workspace_path: &SystemPath,
+) -> Result<Vec<VaultPath>, FSError> {
     let path = pinned_notes_path(workspace_path);
-    match tokio::fs::read_to_string(&path).await {
-        Ok(body) => {
-            let parsed: PinnedNotesFile =
-                toml::from_str(&body).map_err(|e| FSError::SerializationError(e.to_string()))?;
-            Ok(parsed.notes.into_iter().map(|n| n.canonical()).collect())
+    run_io("pinned notes read", move || {
+        match std::fs::read_to_string(&path) {
+            Ok(body) => {
+                let parsed: PinnedNotesFile = toml::from_str(&body)
+                    .map_err(|e| FSError::SerializationError(e.to_string()))?;
+                Ok(parsed.notes.into_iter().map(|n| n.canonical()).collect())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(FSError::ReadFileError(e)),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(FSError::ReadFileError(e)),
-    }
+    })
+    .await
 }
 
 /// Write the whole list, creating `.kimun/` if needed. Entries are
@@ -123,16 +129,17 @@ pub async fn write_pinned_notes(
     };
     let body =
         toml::to_string_pretty(&file).map_err(|e| FSError::SerializationError(e.to_string()))?;
-    tokio::task::spawn_blocking(move || system::replace_atomically(&path, body.as_bytes()))
-        .await
-        .map_err(|e| FSError::ReadFileError(std::io::Error::other(e)))??;
-    Ok(())
+    run_io("pinned notes write", move || {
+        system::replace_atomically(&path, body.as_bytes())?;
+        Ok(())
+    })
+    .await
 }
 
 /// The one read-modify-write seam. Takes the pin file's lock, reads the
 /// list, applies `f`, and writes the list back when `f` reports a change.
 /// `f` returns `(result, changed)`; `result` is handed back untouched.
-pub async fn edit<R>(
+pub(crate) async fn edit<R>(
     workspace_path: &SystemPath,
     f: impl FnOnce(&mut Vec<VaultPath>) -> (R, bool),
 ) -> Result<R, FSError> {
@@ -157,7 +164,7 @@ pub fn position_of(notes: &[VaultPath], path: &VaultPath) -> Option<usize> {
 
 /// Pin `path` (appending) or unpin it if already pinned. Unpinning always
 /// works; pinning is refused at the cap.
-pub fn toggle(notes: &mut Vec<VaultPath>, path: &VaultPath) -> PinToggle {
+pub(crate) fn toggle(notes: &mut Vec<VaultPath>, path: &VaultPath) -> PinToggle {
     let path = path.canonical();
     if let Some(i) = position_of(notes, &path) {
         notes.remove(i);
@@ -186,7 +193,7 @@ pub fn remove(notes: &mut Vec<VaultPath>, path: &VaultPath) -> bool {
 
 /// Move the entry at `from` so it lands at index `to`. Out-of-range or
 /// no-op moves return `false` and leave the list untouched.
-pub fn move_entry(notes: &mut Vec<VaultPath>, from: usize, to: usize) -> bool {
+pub(crate) fn move_entry(notes: &mut Vec<VaultPath>, from: usize, to: usize) -> bool {
     if from == to || from >= notes.len() || to >= notes.len() {
         return false;
     }
@@ -200,7 +207,7 @@ pub fn move_entry(notes: &mut Vec<VaultPath>, from: usize, to: usize) -> bool {
 /// stale copy of the list (a dialog whose rows predate an external edit)
 /// moves the note it meant to, or nothing. `false` — and no change — when
 /// `path` is not pinned, `delta` is zero, or the move would leave the list.
-pub fn move_by(notes: &mut Vec<VaultPath>, path: &VaultPath, delta: isize) -> bool {
+pub(crate) fn move_by(notes: &mut Vec<VaultPath>, path: &VaultPath, delta: isize) -> bool {
     let Some(from) = position_of(notes, path) else {
         return false;
     };
@@ -291,7 +298,7 @@ async fn best_effort_edit(
 }
 
 /// A note was renamed or moved: keep its pin.
-pub async fn on_note_renamed(workspace_path: &SystemPath, from: &VaultPath, to: &VaultPath) {
+pub(crate) async fn on_note_renamed(workspace_path: &SystemPath, from: &VaultPath, to: &VaultPath) {
     best_effort_edit(workspace_path, "renaming a note", |all| {
         rewrite_note_rename(all, from, to)
     })
@@ -299,7 +306,11 @@ pub async fn on_note_renamed(workspace_path: &SystemPath, from: &VaultPath, to: 
 }
 
 /// A directory was renamed: keep every pin beneath it.
-pub async fn on_directory_renamed(workspace_path: &SystemPath, from: &VaultPath, to: &VaultPath) {
+pub(crate) async fn on_directory_renamed(
+    workspace_path: &SystemPath,
+    from: &VaultPath,
+    to: &VaultPath,
+) {
     best_effort_edit(workspace_path, "renaming a directory", |all| {
         rewrite_directory_rename(all, from, to)
     })
@@ -307,12 +318,12 @@ pub async fn on_directory_renamed(workspace_path: &SystemPath, from: &VaultPath,
 }
 
 /// A note was deleted: drop its pin.
-pub async fn on_note_deleted(workspace_path: &SystemPath, path: &VaultPath) {
+pub(crate) async fn on_note_deleted(workspace_path: &SystemPath, path: &VaultPath) {
     best_effort_edit(workspace_path, "deleting a note", |all| remove(all, path)).await;
 }
 
 /// A directory was deleted: drop every pin beneath it.
-pub async fn on_directory_deleted(workspace_path: &SystemPath, dir: &VaultPath) {
+pub(crate) async fn on_directory_deleted(workspace_path: &SystemPath, dir: &VaultPath) {
     best_effort_edit(workspace_path, "deleting a directory", |all| {
         remove_under_directory(all, dir)
     })

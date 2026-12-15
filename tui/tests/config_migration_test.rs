@@ -59,6 +59,7 @@ current_workspace = "notes"
 
 [workspaces.notes]
 path = '{}'
+last_paths = ["/x"]
 created = "2026-01-01T00:00:00Z"
 "#,
             workspace_dir.path().display()
@@ -66,15 +67,14 @@ created = "2026-01-01T00:00:00Z"
     )
     .unwrap();
 
+    assert!(
+        std::fs::read_to_string(&cfg_path)
+            .unwrap()
+            .contains("last_paths"),
+        "the fixture must carry last_paths for the save to have something to drop"
+    );
     let mut settings =
         kimun_notes::settings::AppSettings::load_from_file(cfg_path.clone()).unwrap();
-    if let Some(wc) = settings.workspace_config.as_mut() {
-        wc.workspaces
-            .get_mut("notes")
-            .unwrap()
-            .last_paths
-            .push("ghost.md".into());
-    }
     settings.save_to_disk().unwrap();
     let raw = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(

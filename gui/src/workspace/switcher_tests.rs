@@ -206,7 +206,8 @@ fn opening_reads_the_settings_again(cx: &mut TestAppContext) {
         .workspace_config
         .as_mut()
         .unwrap()
-        .add_workspace("c".into(), extra)
+        .registry
+        .add("c", extra)
         .unwrap();
     press(&started, "f5", cx);
     let names: Vec<String> = rows(&started, cx).into_iter().map(|(n, _)| n).collect();

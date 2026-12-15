@@ -1,16 +1,26 @@
+// The facet family and the image embeds are toolkit code: only Kimün's own
+// apps use them, so the `toolkit` feature removes them from the build
+// (design/adr/0093). Their public items are re-exported by `crate::toolkit`.
+#[cfg(feature = "toolkit")]
 pub(crate) mod blocks;
+#[cfg(feature = "toolkit")]
 pub(crate) mod collection;
+#[cfg(any(test, feature = "toolkit"))]
 mod container_prefix;
 pub(crate) mod content_extractor;
+#[cfg(feature = "toolkit")]
 pub(crate) mod facet_counts;
+#[cfg(feature = "toolkit")]
 pub(crate) mod facet_view;
+#[cfg(feature = "toolkit")]
 pub(crate) mod facets;
 mod footnotes;
+#[cfg(feature = "toolkit")]
 pub(crate) mod image_embed;
 pub(crate) mod link_target;
 mod list_marker;
 pub(crate) mod properties;
-mod property_links;
+pub(crate) mod property_links;
 mod rendered_match;
 pub(crate) mod stemming;
 mod tag_placement;
@@ -22,27 +32,11 @@ pub use properties::{
     PropertyDateTime, PropertyEntry, PropertyInput, PropertyKind, PropertyValue,
 };
 
-// Facets: what a user can pick to narrow a note to the blocks tied to it
-// (see `CONTEXT.md`, **Facet**). Pure functions over note text.
-pub use blocks::{BlockKind, NoteBlock};
-pub use collection::{
-    in_view_count_collection, merge_entries, plan_collection, select_collection, NotePlan,
-};
-pub use facet_counts::{in_view_count, in_view_counts};
-pub use facet_view::{
-    plan_chunks, reveal, reveal_gap, ChunkPlan, Crumb, Reveal, GAP_SHOW_ALL_MAX, MAX_RANGES,
-};
-pub use facets::{note_facets, select_blocks, Facet, FacetEntry, FacetKind, NoteFacets};
-pub use image_embed::{
-    all_image_embeds, allow_host, forget_host, host_listed, host_matches, host_of, normalize_host,
-    normalize_image_url, resolve_image_embed, AllowedHosts, FoundEmbed, ImageEmbed,
-    RemoteImageEmbed,
-};
-pub use property_links::{property_link_targets, wikilink_target_spans, wikilink_targets};
-pub use tasks::toggle_task;
+pub use property_links::property_link_targets;
+pub(crate) use tasks::toggle_task;
 
 pub(crate) use link_target::unique_wikilink;
-pub use link_target::{markdown_attachment, NoteTarget};
+pub use link_target::NoteTarget;
 pub(crate) use rendered_match::{rendered_span, RenderedMatch};
 
 use std::fmt::Display;
@@ -54,6 +48,7 @@ pub use content_extractor::text_below_frontmatter;
 pub(crate) use content_extractor::{process_image_links, replace_note_links};
 
 use crate::nfs::VaultPath;
+use crate::note_version::NoteVersion;
 
 /// Scan helpers — live text analysis over editor buffer fragments: link and
 /// wikilink spans, exclusion zones (code/frontmatter/links), label tokens,
@@ -62,8 +57,11 @@ use crate::nfs::VaultPath;
 /// chunks, links) goes through [`NoteDetails`] instead.
 pub(crate) mod diacritics;
 
-pub mod scan {
+/// Re-exported as `crate::toolkit::scan` (design/adr/0093).
+pub(crate) mod scan {
+    #[cfg(feature = "toolkit")]
     pub use super::container_prefix::{container_prefix, Container, ContainerPrefix};
+    #[cfg(feature = "toolkit")]
     pub use super::content_extractor::{
         frontmatter_lines, heading_display_text, heading_section_range,
         is_inside_code_link_or_frontmatter, is_inside_exclusion_zone, is_remote_url,
@@ -72,11 +70,14 @@ pub mod scan {
         url_with_allowed_scheme, wikilink_char_spans, ExclusionZones, FrontmatterLines, LinkSpan,
         LinkSpanKind,
     };
+    #[cfg(feature = "toolkit")]
     pub use super::footnotes::{
         footnote_definition_span, footnote_label_key, footnote_marker_spans, FootnoteDefinition,
         FootnoteIndex, FootnoteMarker, FootnoteSpan, Footnotes,
     };
+    #[cfg(feature = "toolkit")]
     pub use super::list_marker::{item_list_marker, line_list_marker, ListMarker, MarkerKind};
+    #[cfg(feature = "toolkit")]
     pub use super::tag_placement::{PlacedTags, TagPlacement};
 
     /// A label token detected in note text, with byte-offset range and the
@@ -135,12 +136,8 @@ pub fn is_hashtag_label(label: &str) -> bool {
 /// `#hashtags` (see [`extract_labels`]) plus the items of its frontmatter
 /// `tags` property, in either frontmatter format. Lowercased, deduplicated,
 /// sorted.
-///
-/// ```
-/// let text = "+++\ntags = [\"Project\", \"q1\"]\n+++\nNotes #q1 #draft";
-/// assert_eq!(kimun_core::note::note_tags(text), ["draft", "project", "q1"]);
-/// ```
-pub fn note_tags(text: &str) -> Vec<String> {
+#[cfg(test)]
+pub(crate) fn note_tags(text: &str) -> Vec<String> {
     tags_with(
         walk::walk(text).tag_names(),
         &NoteDetails::property_set_of(text),
@@ -169,14 +166,8 @@ fn tags_with(labels: Vec<String>, frontmatter: &properties::PropertySet) -> Vec<
 /// (e.g. [`VaultPath::note_path_from`] and [`VaultPath::resolve_link_in_note`])
 /// or read the note's links from the index.
 ///
-/// ```
-/// let text = "[[Plan#Goals|goals]] [doc](../doc.md) <https://x.y>";
-/// assert_eq!(
-///     kimun_core::note::note_link_targets(text),
-///     ["Plan#Goals", "../doc.md", "https://x.y"]
-/// );
-/// ```
-pub fn note_link_targets(text: &str) -> Vec<String> {
+#[cfg(test)]
+pub(crate) fn note_link_targets(text: &str) -> Vec<String> {
     walk::walk(text).link_targets()
 }
 
@@ -194,9 +185,9 @@ pub struct NoteHeading {
 }
 
 /// What a note's own text declares about it, read in one pass over its
-/// frontmatter and one walk over the note: its labels (as [`note_tags`]),
+/// frontmatter and one walk over the note: its labels (as `note_tags`),
 /// its frontmatter properties, its headings and its link targets (as
-/// [`note_link_targets`]; frontmatter and code skipped).
+/// `note_link_targets`; frontmatter and code skipped).
 ///
 /// ```
 /// let text = "---\n# a comment, not a heading\nstatus: done\n---\n# Title\n```\n# code\n```\n#todo [[other]]";
@@ -218,7 +209,7 @@ pub struct NoteMetadata {
     /// Headings in order.
     pub headings: Vec<NoteHeading>,
     /// Link targets in document order, as written — strings mixing vault
-    /// targets and URLs, not resolved vault paths; see [`note_link_targets`].
+    /// targets and URLs, not resolved vault paths; see `note_link_targets`.
     pub links: Vec<String>,
 }
 
@@ -408,6 +399,11 @@ impl NoteContentData {
     /// hash.
     pub fn new(title: String, hash: u64) -> Self {
         Self { title, hash }
+    }
+
+    /// The [`NoteVersion`] of the text this data describes.
+    pub fn version(&self) -> NoteVersion {
+        NoteVersion::from_hash(self.hash)
     }
 }
 

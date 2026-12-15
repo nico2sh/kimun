@@ -84,8 +84,8 @@ impl Workspace {
 
     /// The flush [`Self::leave_note`] started ended: `then` hears whether
     /// everything is written ([`NoteLeft::Flushed`]) or the note stays (the
-    /// flush failed, flashed; or a note was asked for meanwhile, which
-    /// opens instead), its tick back.
+    /// flush failed, flashed, or met a save conflict, which asks; or a note
+    /// was asked for meanwhile, which opens instead), its tick back.
     #[expect(
         clippy::too_many_arguments,
         reason = "each argument is distinct context; a parameter struct would only move the list"
@@ -108,13 +108,15 @@ impl Workspace {
         self.block_input_in(group, false, cx);
         let host = self.host_in(group);
         let note_wanted = host.is_some_and(|h| h.is_open_wanted());
-        if let Some(problem) = problem {
+        if let Some(failure) = problem {
             let note = self.note_name_in(group);
             self.restart_tick_unless_read_only_in(group);
-            self.flash_error(
-                format!("Couldn't save {note}: {problem}. {name} was not opened."),
-                cx,
-            );
+            if let Some(problem) = self.problem_unless_conflict(group, failure, cx) {
+                self.flash_error(
+                    format!("Couldn't save {note}: {problem}. {name} was not opened."),
+                    cx,
+                );
+            }
             then(self, NoteLeft::Stays, window, cx);
         } else if note_wanted {
             // A note was asked for meanwhile: it opens instead.

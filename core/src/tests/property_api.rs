@@ -9,7 +9,7 @@ use crate::*;
 
 async fn new_vault() -> (tempfile::TempDir, NoteVault) {
     let tmp = tempfile::TempDir::new().unwrap();
-    let cfg = VaultConfig::new(crate::system::sys(tmp.path()));
+    let cfg = VaultConfig::for_test(crate::system::sys(tmp.path()));
     let vault = NoteVault::new(cfg).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (tmp, vault)

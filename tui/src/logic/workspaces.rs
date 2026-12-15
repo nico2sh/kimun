@@ -37,16 +37,13 @@ impl ListRow for WorkspaceRow {}
 /// Every configured workspace, sorted by name, the current one marked.
 /// Empty when the settings hold no workspace config.
 pub fn workspace_rows(settings: &AppSettings) -> Vec<WorkspaceRow> {
-    let Some(config) = settings.workspace_config.as_ref() else {
-        return Vec::new();
-    };
-    let current = &config.global.current_workspace;
-    // `workspaces` is a BTreeMap: iteration is already sorted by name.
-    config
-        .workspaces
-        .iter()
+    let registry = settings.registry();
+    let current = registry.current_name_raw();
+    // The registry lists its entries sorted by name.
+    registry
+        .entries()
         .map(|(name, entry)| WorkspaceRow {
-            name: name.clone(),
+            name: name.to_string(),
             path: entry.path.clone(),
             folder: entry.effective_path().display().to_string(),
             current: name == current,
@@ -69,15 +66,24 @@ mod tests {
 
     use super::*;
     use crate::settings::workspace_config::WorkspaceConfig;
+    use kimun_core::workspace::WorkspaceRegistry;
 
     fn settings(names: &[&str], current: &str) -> AppSettings {
-        let mut config = WorkspaceConfig::new_empty();
+        let mut added = WorkspaceRegistry::new();
         for name in names {
-            config
-                .add_workspace((*name).to_string(), PathBuf::from(format!("notes-{name}")))
+            added
+                .add(name, PathBuf::from(format!("notes-{name}")))
                 .unwrap();
         }
-        config.global.current_workspace = current.to_string();
+        let entries = added
+            .entries()
+            .map(|(name, entry)| (name.to_string(), entry.clone()))
+            .collect();
+        // `from_parts`, so the pointer may be empty or name no entry.
+        let config = WorkspaceConfig {
+            registry: WorkspaceRegistry::from_parts(current.to_string(), entries),
+            ..WorkspaceConfig::new_empty()
+        };
         let mut settings = AppSettings::default();
         settings.workspace_config = Some(config);
         settings

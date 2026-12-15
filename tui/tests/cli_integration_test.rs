@@ -157,12 +157,12 @@ async fn test_cli_custom_config() {
     // Verify the config is honoured: settings loaded from the custom path
     // should point to our temp workspace via its workspace_config entry.
     let settings = AppSettings::load_from_file(config_path.clone()).expect("settings should load");
-    let ws_config = settings
-        .workspace_config
-        .as_ref()
-        .expect("--config flag should load settings from the specified file");
-    let default_ws = ws_config
-        .workspaces
+    assert!(
+        settings.workspace_config.is_some(),
+        "--config flag should load settings from the specified file"
+    );
+    let default_ws = settings
+        .registry()
         .get("default")
         .expect("should have the 'default' workspace");
     // `effective_path`, not `path`: `resolve_paths` leaves `path` exactly as

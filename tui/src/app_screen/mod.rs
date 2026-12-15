@@ -78,6 +78,15 @@ pub trait AppScreen: Send {
 
     fn get_kind(&self) -> ScreenKind;
 
+    /// Called before the person leaves this screen (a quit, or a switch to
+    /// another screen), ahead of [`Self::on_exit`] and of any state the
+    /// leaving changes. `false` stops it: the screen shows why (the editor's
+    /// save-conflict dialog), and a later attempt asks again. Default: go
+    /// ahead.
+    async fn before_leave(&mut self, _tx: &AppTx) -> bool {
+        true
+    }
+
     /// Called once just before the screen is removed from the app (quit or screen transition).
     /// Default implementation is a no-op.
     async fn on_exit(&mut self, _tx: &AppTx) {}

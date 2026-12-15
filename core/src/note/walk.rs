@@ -2274,7 +2274,7 @@ mod tests {
     // decoding. An attachment destination is decoded like a note's.
     #[test]
     fn links_that_need_no_decoding_read_as_before() {
-        use crate::note::{markdown_attachment, NoteTarget};
+        use crate::note::{link_target::markdown_attachment, NoteTarget};
         let at = VaultPath::new("/wiki/index.md");
         let links = walk("[a](<my page.md>) [d](plain.md)").index_links(&at);
         assert_eq!(targets(&links), ["/wiki/my page.md", "/wiki/plain.md"]);
@@ -3304,7 +3304,7 @@ mod tests {
     fn whitespace_left_by_a_wikilink_alias_is_trimmed() {
         let note = "# Heading [[a|]]\n";
         assert_eq!(walk(note).headings(note)[0].text, "Heading");
-        assert!(crate::note::scan::heading_section_range(note, "Heading").is_some());
+        assert!(crate::note::content_extractor::heading_section_range(note, "Heading").is_some());
         let chunks = crate::note::content_extractor::get_content_chunks("see [[a|]]");
         assert_eq!(chunks[0].text, "see");
         let note = "# [[a| ]]\n";
@@ -4014,7 +4014,7 @@ mod tests {
         let mut at = 0;
         let mut highlighted = Vec::new();
         for row in note.split('\n') {
-            let spans = crate::note::scan::wikilink_char_spans(row).into_iter();
+            let spans = crate::note::content_extractor::wikilink_char_spans(row).into_iter();
             // ASCII alphabet: chars are bytes.
             highlighted.extend(spans.map(|s| at + s.start..at + s.end));
             at += row.len() + 1;

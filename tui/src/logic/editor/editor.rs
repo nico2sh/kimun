@@ -25,7 +25,7 @@ use crate::logic::editor::{markdown_edits, plain_keys, typing_run};
 use crate::logic::input::{Button, Key, KeyInput, Mods, PointerInput, PointerKind};
 use crate::logic::message::{AppMessage, AppTx};
 use crate::logic::text_action::TextAction;
-use kimun_core::note::scan::Footnotes;
+use kimun_core::toolkit::scan::Footnotes;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -446,7 +446,7 @@ impl Editor {
         ) else {
             return Vec::new();
         };
-        let label_of = |span: &kimun_core::note::scan::FootnoteSpan| -> String {
+        let label_of = |span: &kimun_core::toolkit::scan::FootnoteSpan| -> String {
             line.chars()
                 .skip(span.label.start)
                 .take(span.label.len())
@@ -637,7 +637,7 @@ impl Editor {
     /// area: its buffer row and the text of that row. `None` when the cell
     /// draws no checkbox, or the row is in a code block. Reads the last layout
     /// and moves nothing. A host that shows the text read-only uses it to
-    /// toggle the task ([`kimun_core::note::toggle_task`]). A host that edits
+    /// toggle the task ([`kimun_core::toolkit::toggle_task`]). A host that edits
     /// the text flips it with [`Self::toggle_task_box`].
     pub fn task_marker_at_screen(&self, row: u16, col: u16) -> Option<(usize, String)> {
         let display = &self.session.display;
@@ -3707,7 +3707,7 @@ mod tests {
         assert!(editor.jump_to_footnote_definition("a", (0, 7)));
         let link = FollowTarget::Link {
             target: "other".into(),
-            kind: kimun_core::note::scan::LinkSpanKind::WikiLink,
+            kind: kimun_core::toolkit::scan::LinkSpanKind::WikiLink,
         };
         assert_eq!(
             editor.follow_footnote(&link),
@@ -3778,7 +3778,7 @@ mod tests {
     /// target names a note (wikilink) or is a path (markdown).
     #[test]
     fn follow_target_at_cursor_carries_the_link_kind() {
-        use kimun_core::note::scan::LinkSpanKind;
+        use kimun_core::toolkit::scan::LinkSpanKind;
         let mut editor = make_editor();
         editor.set_text("[[a/dup]] [x](dup.md) ![i](p.png)".to_string());
         for (col, target, kind) in [

@@ -16,24 +16,54 @@
 //!   are served from a SQLite index that mirrors the notes on disk. It can be
 //!   rebuilt at any time from the files, which remain the source of truth.
 //! - **`nfs` and `system` own the filesystem.** Every direct
-//!   `std::fs`/`tokio::fs` call lives in one of them: [`nfs`] for vault-scoped
+//!   `std::fs` call lives in one of them: [`nfs`] for vault-scoped
 //!   work (notes, addressed by [`VaultPath`]) and [`system`]
 //!   for host-scoped work (the app's own directories, cross-volume moves).
 //!   The rest of the crate goes through them.
+//! - **A stable tier and a toolkit.** The vault library is the stable API.
+//!   What Kimün's own apps need to draw and edit note text lives in the
+//!   `toolkit` module, behind the `toolkit` feature, and can change in any
+//!   release (design/adr/0093).
+//!
+//! An app that stores named workspaces in a config file opens one with
+//! [`workspace::Workspace`] and does not build a [`VaultConfig`] itself.
+//!
+//! # Where to find things
+//!
+//! - **Opening a vault.** [`NoteVault`], [`VaultConfig`], [`EditOrigin`],
+//!   [`IndexFile`] and [`workspace::Workspace`].
+//! - **Notes.** The [`note`] module (parsed details, chunks, tags) and the
+//!   note operations on [`NoteVault`]: create, read, save, rename, delete.
+//! - **Search.** [`SearchTerms`], [`Filter`] and the other query types, run
+//!   with [`NoteVault::search_notes`].
+//! - **Links and labels.** Backlinks, link targets and labels, in the
+//!   [`note`] module and on [`NoteVault`].
+//! - **Wiki.** [`WikiDeclaration`] and the wiki operations on [`NoteVault`].
+//! - **Cards.** [`Card`], [`CardFile`], [`Entity`] and [`NoteType`].
+//! - **Errors.** The [`error`] module: `VaultError`, `FSError`, `DBError`.
+//! - **Paths.** [`VaultPath`] and [`nfs`] inside a vault, [`SystemPath`] and
+//!   [`system`] for the host machine.
+//! - **Toolkit.** The `toolkit` feature adds a `toolkit` module for Kimün's
+//!   own apps. It is off by default, and it can change in any release.
 //!
 //! # Example
 //!
-//! Create a vault in a temporary directory, write a note, and read it back:
+//! Create a vault in a temporary directory, write a note, and read it back.
+//! The index lives in a second temporary directory, outside the notes:
 //!
-//! ```no_run
-//! use kimun_core::{NoteVault, SystemPath, VaultConfig};
+//! ```
+//! use kimun_core::{EditOrigin, IndexFile, NoteVault, SystemPath, VaultConfig};
 //! use kimun_core::nfs::VaultPath;
 //!
 //! let dir = tempfile::tempdir().unwrap();
+//! let cache = tempfile::tempdir().unwrap();
 //! let root = SystemPath::try_absolute(dir.path()).unwrap();
-//! let rt = tokio::runtime::Runtime::new().unwrap();
-//! rt.block_on(async {
-//!     let vault = NoteVault::new(VaultConfig::new(root)).await.unwrap();
+//! let cache_dir = SystemPath::try_absolute(cache.path()).unwrap();
+//! // Any executor runs core; this example uses a plain `block_on`.
+//! futures_executor::block_on(async {
+//!     let index = IndexFile::in_dir(&cache_dir, "demo");
+//!     let config = VaultConfig::new(root, index, EditOrigin::Person);
+//!     let vault = NoteVault::new(config).await.unwrap();
 //!     let path = VaultPath::new("/hello.md");
 //!     vault.create_note(&path, "# Hello\n").await.unwrap();
 //!     let text = vault.get_note_text(&path).await.unwrap();
@@ -41,7 +71,10 @@
 //! });
 //! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 mod action_effect;
+mod blocking_work;
 pub(crate) mod card;
 pub(crate) mod dates;
 /// Optional section embeddings for the fused search (feature `embeddings`).
@@ -59,10 +92,14 @@ pub mod nfs;
 pub mod note;
 pub(crate) mod note_locks;
 pub(crate) mod note_rename;
+mod note_version;
 pub(crate) mod sync;
 /// Host-scoped paths and file operations: the machine kimün runs on, its
 /// directories, and the file operations carrying OS-specific knowledge.
 pub mod system;
+#[cfg(feature = "toolkit")]
+#[cfg_attr(docsrs, doc(cfg(feature = "toolkit")))]
+pub mod toolkit;
 mod vault_actions;
 mod vault_attachments;
 mod vault_browse;
@@ -91,20 +128,22 @@ mod vault_zone;
 mod wiki;
 mod wiki_answer;
 mod wiki_okf;
+pub mod workspace;
 pub use action_effect::{ActionEffect, AppliedAction, NoteChange};
 pub use card::{
     Card, CardError, CardFile, CardStamp, CardStatus, Entity, EntityKind, NoteType,
     CARD_PROMPT_VERSION,
 };
+/// The date and time types in this crate's API (`NoteDate`, search date
+/// filters, journal dates) are `chrono` types; this re-export lets a caller use
+/// the same version without a dependency of its own.
+pub use chrono;
 pub use extract::{source_file_content_type, ExtractError};
 pub use index::file::IndexFile;
-pub use index::query_lexer::{lex_query, query_token_at, QueryField, QueryToken, QueryTokenAt};
 pub use index::search_filter::{Filter, FilterKind, FilterValue, MatchMode};
 pub use index::search_terms::{
-    expand_bare_note_prefixes, label_query_term, query_has_unterminated_quote, query_token_spans,
-    quote_query_term, strip_order_directive, with_order_directive, LabelFilter, OrderBy,
-    OrderField, PropertyFilter, PropertyOp, PropertyTest, QueryTokenClass, QueryTokenSpan,
-    SearchTerms, MAX_QUERY_LEN,
+    label_query_term, quote_query_term, strip_order_directive, with_order_directive, LabelFilter,
+    OrderBy, OrderField, PropertyFilter, PropertyOp, PropertyTest, SearchTerms, MAX_QUERY_LEN,
 };
 pub use index::{NoteSuggestion, PropertySortValue, TagSuggestion};
 pub use nfs::pinned_notes::{PinOutcome, PinToggle, PINNED_NOTES_CAP};
@@ -117,17 +156,18 @@ pub use nfs::wiki_declaration::{
     normalize_path_text, DeclarationChange, WikiDeclaration, WikiDeclarationKey,
     WIKI_DECLARATION_LABEL,
 };
-pub use nfs::{restore_backup, BackupRef, EntryKind};
-pub use system::{image_extension, Host, ImageCache, SystemPath, IMAGE_CACHE_CAP};
+pub use nfs::{BackupRef, EntryKind};
+pub use note_version::NoteVersion;
+pub use system::{Host, SystemPath};
 pub use vault_actions::{
     note_text_hash, with_source_properties, ActionTarget, VaultAction, SOURCE_DATE_PROPERTY,
     SOURCE_PROPERTY,
 };
 pub use vault_browse::{NotesValidation, VaultBrowseOptions, VaultBrowseOptionsBuilder};
-pub use vault_config::{
-    VaultConfig, DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH, DEFAULT_JOURNAL_PATH,
-};
-pub use vault_dates::{NoteDate, JOURNAL_DATE_SOURCE};
+pub use vault_config::{EditOrigin, VaultConfig, DEFAULT_JOURNAL_PATH};
+pub(crate) use vault_config::{DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH};
+pub use vault_dates::NoteDate;
+pub(crate) use vault_dates::JOURNAL_DATE_SOURCE;
 pub use vault_fused::{FusedHit, FusedResults, MatchedBy, MAX_QUERIES};
 pub use vault_regroup::{RegroupFolder, RegroupParent, RegroupPlan, RegroupPreview};
 pub use vault_results::{
@@ -138,13 +178,12 @@ pub use vault_search::{DateFilter, DateSource};
 pub use vault_undo::{RenamedNote, UndoRecord, UndoReport};
 pub use vault_zone::Zone;
 pub use wiki::{
-    group_page_path, regroup_target, source_slug, split_parent_target, Catalogue, CatalogueEntry,
-    CatalogueGroup, CatalogueView, RenameOutcome, SaveClipRequest, SaveSourceRequest, Severity,
-    SkippedSource, StampReport, WikiFinding, WikiIndexReport, WikiInitEntry, WikiInitOptions,
-    WikiInitReport, WikiReport, WikiRule, CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS,
-    OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
+    Catalogue, CatalogueEntry, CatalogueGroup, CatalogueView, RenameOutcome, SaveClipRequest,
+    SaveSourceRequest, Severity, SkippedSource, StampReport, WikiFinding, WikiIndexReport,
+    WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport, WikiRule, CATALOGUE_CAP,
+    CATALOGUE_DESCRIPTION_CHARS, SOURCE_URL,
 };
-pub use wiki_answer::{AnswerCitation, WikiAnswer, ANSWER_PAGE_TYPE};
+pub use wiki_answer::{AnswerCitation, WikiAnswer};
 
 use std::{
     collections::HashMap,
@@ -169,7 +208,7 @@ use crate::nfs::DirectoryEntryData;
 /// (a name every increment collides with) would otherwise spin forever. Shared
 /// by [`NoteVault::free_note_path`] and
 /// [`NoteVault::create_note_avoiding_conflicts`] so the name they pick agrees.
-pub const MAX_CONFLICT_ATTEMPTS: usize = 100;
+pub(crate) const MAX_CONFLICT_ATTEMPTS: usize = 100;
 
 /// Timing summary of an indexing pass.
 pub struct IndexReport {
@@ -212,11 +251,11 @@ pub struct NoteVault {
     /// The vault's searchable note index. Crate-visible so the index module's
     /// own tests can exercise vault-level flows against index internals.
     pub(crate) index: NoteIndex,
-    /// Whether destructive writes back up the previous content first. Mirrors
-    /// [`VaultConfig::backup`]; see its docs.
+    /// Whether destructive writes back up the previous content first. Set by
+    /// [`EditOrigin::Automated`].
     backup: bool,
     /// Whether automated edits refuse to change existing entries in the
-    /// declared sources folder. Mirrors [`VaultConfig::protect_sources`].
+    /// declared sources folder. Set by [`EditOrigin::Automated`].
     protect_sources: bool,
     /// Per-note in-process write locks; see [`NoteLocks`]. Shared across
     /// clones.
@@ -224,14 +263,14 @@ pub struct NoteVault {
     /// The vault id, read from disk once and then served from memory. Shared
     /// across clones; the id is stable
     /// for the life of the vault, so caching cannot go stale.
-    vault_id: Arc<tokio::sync::OnceCell<nfs::vault_id::VaultId>>,
+    vault_id: Arc<async_lock::OnceCell<nfs::vault_id::VaultId>>,
     /// When set, every backup this handle (and its clones) writes is added
     /// here. Only the handle `apply_action_*` builds for one action sets
     /// it.
     backup_log: Option<nfs::BackupLog>,
 }
 
-// SqlitePool doesn't implement PartialEq; two vaults are equivalent when they
+// The index pool doesn't implement PartialEq; two vaults are equivalent when they
 // point at the same workspace.
 impl PartialEq for NoteVault {
     fn eq(&self, other: &Self) -> bool {
@@ -245,8 +284,9 @@ impl NoteVault {
     /// needed.
     pub async fn new(config: VaultConfig) -> Result<Self, VaultError> {
         debug!("Creating new vault Instance");
-        let backup = config.backup;
-        let protect_sources = config.protect_sources;
+        let automated = config.origin == EditOrigin::Automated;
+        let backup = automated;
+        let protect_sources = automated;
         let workspace_path = config.workspace_path;
         if !workspace_path.exists() {
             return Err(VaultError::VaultPathNotFound {
@@ -260,9 +300,7 @@ impl NoteVault {
             }));
         };
 
-        let index_file = config
-            .index
-            .unwrap_or_else(|| IndexFile::legacy_in_workspace(&workspace_path));
+        let index_file = config.index;
         let journal_path = VaultPath::new(DEFAULT_JOURNAL_PATH);
         // A declaration that cannot be read or is invalid gives no wiki folder
         // here; the wiki commands report that error themselves.
@@ -284,12 +322,12 @@ impl NoteVault {
         let note_vault = Self {
             workspace_path: Arc::new(workspace_path),
             journal_path,
-            inbox_path: VaultPath::new(DEFAULT_INBOX_PATH),
+            inbox_path: config.inbox,
             index,
             backup,
             protect_sources,
             note_locks: NoteLocks::default(),
-            vault_id: Arc::new(tokio::sync::OnceCell::new()),
+            vault_id: Arc::new(async_lock::OnceCell::new()),
             backup_log: None,
         };
         Ok(note_vault)
@@ -325,9 +363,10 @@ impl NoteVault {
     /// Runs on a blocking thread because it does synchronous filesystem I/O.
     async fn fail_on_case_conflicts(&self) -> Result<(), VaultError> {
         let workspace = self.workspace_path.clone();
-        let conflicts = tokio::task::spawn_blocking(move || nfs::check_case_conflicts(&workspace))
-            .await
-            .map_err(|e| VaultError::TaskJoin(format!("case-conflict scan: {}", e)))?;
+        let conflicts = blocking_work::run_blocking("case-conflict scan", move || {
+            nfs::check_case_conflicts(&workspace)
+        })
+        .await?;
         if !conflicts.is_empty() {
             return Err(VaultError::CaseConflict { conflicts });
         }
@@ -335,14 +374,15 @@ impl NoteVault {
     }
     /// Brings the index in step with the vault on disk. Opening the vault
     /// already self-healed the index schema, so all that remains
-    /// is a sync pass: a quick existence scan when the index was already
-    /// current, or a full scan when it was just healed (and is thus empty).
+    /// is a sync pass: a fast scan when the index was already current, or a
+    /// full scan when it was just healed (and is thus empty). The fast scan
+    /// reads again every note whose size or modified time changed, so an
+    /// edit made by another app while the vault was closed reaches the index.
     /// This can be slow on large vaults.
     pub async fn validate_and_init(&self) -> Result<IndexReport, VaultError> {
         self.fail_on_case_conflicts().await?;
         if self.index.ready() {
-            // We only check if there are new notes
-            self.index_notes(NotesValidation::None).await
+            self.index_notes(NotesValidation::Fast).await
         } else {
             debug!("Index was healed on open — running a full sync");
             self.index_notes(NotesValidation::Full).await
@@ -366,9 +406,9 @@ impl NoteVault {
     /// the validation mode:
     ///
     /// NotesValidation::Full Checks the content of the note by comparing a hash based on the text
-    /// conatined in the file.
-    /// NotesValidation::Fast Checks the size of the file to identify if the note has changed and
-    /// then update the DB entry.
+    /// contained in the file.
+    /// NotesValidation::Fast Checks the size and modified time of the file to identify if the
+    /// note has changed and then update the DB entry.
     /// NotesValidation::None Checks if the note exists or not.
     pub async fn index_notes(
         &self,
@@ -427,11 +467,23 @@ impl NoteVault {
     /// Loads the raw text of the note at `path`.
     ///
     /// When the file doesn't exist you get a [`VaultError::FSError`] wrapping
-    /// `FSError::NotePathNotFound`; you can branch on that to lazily create a
+    /// `FSError::VaultPathNotFound`; you can branch on that to lazily create a
     /// note, or use [`Self::load_or_create_note`] instead.
     pub async fn get_note_text(&self, path: &VaultPath) -> Result<String, VaultError> {
         let text = nfs::load_note(self.workspace_path(), path).await?;
         Ok(text)
+    }
+
+    /// The raw text of `path` and its [`NoteVersion`].
+    ///
+    /// Missing-file behaviour matches [`Self::get_note_text`].
+    pub async fn load_note_versioned(
+        &self,
+        path: &VaultPath,
+    ) -> Result<(String, NoteVersion), VaultError> {
+        let text = self.get_note_text(path).await?;
+        let version = NoteVersion::of_text(&text);
+        Ok((text, version))
     }
 
     /// Loads a note as [`NoteDetails`], carrying its path, raw text, and parsed
@@ -485,17 +537,19 @@ impl NoteVault {
     }
 
     /// Ends this vault, releasing the index file's handles now instead of
-    /// leaving it to whenever the last clone of the connection pool drops.
+    /// leaving it to whenever the last clone of the index pool drops.
     ///
     /// Call this before renaming, moving or deleting a workspace's index —
     /// Windows refuses to touch a file that any handle still holds open, and
-    /// dropping a pool only *schedules* the close. A vault opened purely to
+    /// dropping a vault does not close the file while any clone, or any
+    /// index work still running, holds the pool. `close` waits for every
+    /// borrowed connection to come back, then closes them all. A vault opened purely to
     /// create or migrate a database should close it before the caller goes on
     /// to move that file around.
     ///
     /// Takes `self` because this is not a per-handle release: clones share one
-    /// connection pool, so closing ends the index for *every* clone, which
-    /// then fails with a closed-pool error on its next query. Consuming the
+    /// index pool, so closing ends the index for *every* clone, which
+    /// then fails with `DBError::DBConnectionClosed` on its next query. Consuming the
     /// receiver keeps that an explicit end-of-life for a vault the caller owns
     /// rather than something a stray clone can do to everyone else — clone
     /// first and close the clone and the same damage is back, so a vault
@@ -513,7 +567,7 @@ impl NoteVault {
     /// before the caller gets to it. It answers "what name would this note
     /// get?" for display — the write-side guarantee is
     /// [`Self::create_note_avoiding_conflicts`], which resolves the same way
-    /// but atomically. When every one of [`MAX_CONFLICT_ATTEMPTS`] candidates
+    /// but atomically. When every one of `MAX_CONFLICT_ATTEMPTS` candidates
     /// is taken, the last one is returned and the caller's create reports the
     /// real error.
     pub async fn free_note_path(&self, path: &VaultPath) -> VaultPath {
@@ -529,7 +583,7 @@ impl NoteVault {
 
     /// Creates a note at `path` with `text`, falling back to
     /// [`VaultPath::get_name_on_conflict`] (and further increments) for up to
-    /// [`MAX_CONFLICT_ATTEMPTS`] if the name is already taken. Unlike
+    /// `MAX_CONFLICT_ATTEMPTS` if the name is already taken. Unlike
     /// [`Self::create_note`], this never fails on collision — it never loads
     /// or overwrites an existing note either, so content that must not be
     /// silently dropped (e.g. a saved Ask answer) always lands in a fresh
@@ -593,7 +647,7 @@ impl NoteVault {
     }
 
     /// Acquires the per-note write lock for `path`; see [`NoteLocks::lock_note`].
-    async fn lock_note(&self, path: &VaultPath) -> tokio::sync::OwnedMutexGuard<()> {
+    async fn lock_note(&self, path: &VaultPath) -> async_lock::MutexGuardArc<()> {
         self.note_locks.lock_note(path).await
     }
 
@@ -631,6 +685,36 @@ impl NoteVault {
     ) -> Result<(NoteEntryData, NoteContentData), VaultError> {
         let _guard = self.lock_note(path).await;
         self.save_note_unlocked(path, text).await
+    }
+
+    /// Writes `text` to `path` only when the note on disk still has `version`.
+    ///
+    /// Under the per-note lock it reads the note, compares its version with
+    /// `version`, and saves as [`Self::save_note`] does. It gives the version
+    /// of the bytes written. Refuses and writes nothing with
+    /// [`VaultError::NoteChanged`] when the note has another version, or with
+    /// [`VaultError::NoteGone`] when there is no file. The lock covers this
+    /// process only: another program can still write between the check and
+    /// the write.
+    pub async fn save_note_checked<S: AsRef<str>>(
+        &self,
+        path: &VaultPath,
+        text: S,
+        version: NoteVersion,
+    ) -> Result<NoteVersion, VaultError> {
+        let _guard = self.lock_note(path).await;
+        let on_disk = match nfs::load_note(self.workspace_path(), path).await {
+            Ok(text) => text,
+            Err(FSError::VaultPathNotFound { .. }) => {
+                return Err(VaultError::NoteGone { path: path.clone() })
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if NoteVersion::of_text(&on_disk) != version {
+            return Err(VaultError::NoteChanged { path: path.clone() });
+        }
+        let (_, content) = self.save_note_unlocked(path, text).await?;
+        Ok(content.version())
     }
 
     /// Like [`save_note`] but assumes the caller already holds the per-note lock

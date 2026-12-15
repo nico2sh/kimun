@@ -12,7 +12,8 @@
 use std::ops::Range;
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::{NoteDetails, scan};
+use kimun_core::note::NoteDetails;
+use kimun_core::toolkit::scan;
 
 /// Locates the byte range of the section identified by `heading`/
 /// `chunk_text` within `note_text`. `None` when nothing resolves — the

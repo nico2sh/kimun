@@ -1,8 +1,9 @@
-//! Installing a small set of files into one folder, safely.
+//! Installing a small set of files into one folder, safely. Used by the
+//! `skill` command, which is the only caller (design/adr/0093).
 
 use std::path::{Component, Path};
 
-use super::{path_to_string, replace_atomically, SystemError, SystemPath};
+use kimun_core::system::{SystemError, SystemPath, path_to_string, replace_atomically};
 
 /// What [`install_files`] did to the folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +17,15 @@ pub enum FolderInstall {
     Replaced(Vec<String>),
 }
 
+/// A [`SystemError::Io`] for a failed filesystem call on `path`.
+fn io_error(action: &'static str, path: &Path, source: std::io::Error) -> SystemError {
+    SystemError::Io {
+        action,
+        path: path_to_string(path),
+        source,
+    }
+}
+
 /// A file name must be exactly one plain path component.
 fn check_name(name: &str) -> Result<(), SystemError> {
     let mut parts = Path::new(name).components();
@@ -25,7 +35,7 @@ fn check_name(name: &str) -> Result<(), SystemError> {
     if ok {
         Ok(())
     } else {
-        Err(SystemError::io(
+        Err(io_error(
             "install",
             Path::new(name),
             std::io::Error::new(
@@ -61,7 +71,7 @@ pub fn install_files(
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(SystemError::io("inspect", dir.as_path(), e)),
+        Err(e) => return Err(io_error("inspect", dir.as_path(), e)),
     }
 
     // Decide what to write before writing anything.
@@ -73,15 +83,13 @@ pub fn install_files(
             Ok(existing) if existing == *bytes => {}
             Ok(_) => differing.push((*name, *bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push((*name, *bytes)),
-            Err(e) => return Err(SystemError::io("read", path.as_path(), e)),
+            Err(e) => return Err(io_error("read", path.as_path(), e)),
         }
     }
-    if !force {
-        if let Some((name, _)) = differing.first() {
-            return Err(SystemError::AlreadyExists {
-                path: path_to_string(dir.join(name).as_path()),
-            });
-        }
+    if !force && let Some((name, _)) = differing.first() {
+        return Err(SystemError::AlreadyExists {
+            path: path_to_string(dir.join(name).as_path()),
+        });
     }
 
     for (name, bytes) in missing.iter().chain(differing.iter()) {

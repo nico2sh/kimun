@@ -44,13 +44,14 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, AppContext as _, Context, Entity, Window};
 use kimun_core::NoteVault;
+use kimun_core::workspace::{RegistryError, WorkspaceRegistry};
 use kimun_notes::logic::ask_flow::AskFlow;
 use kimun_notes::logic::editor_region::EditorRegion;
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::session::FlushResult;
 use kimun_notes::logic::startup::{VaultOpen, try_open_vault};
 use kimun_notes::logic::view_registry::Caps;
-use kimun_notes::settings::{AppSettings, SharedSettings};
+use kimun_notes::settings::{AppSettings, RegistryUpdateError, SharedSettings};
 use tokio::task::JoinError;
 
 use super::note::Closing;
@@ -60,6 +61,10 @@ use crate::editor_view::EditorView;
 use crate::remote_image::RemoteImages;
 use crate::startup;
 use crate::status_row::Status;
+
+/// What a [`write_registry`] resolves to: the change's answer, or the reason
+/// the write failed.
+pub(super) type RegistryWrite<T> = Result<Result<T, RegistryError>, String>;
 
 /// One settings write at a time, process-wide: each reads the settings as
 /// they are when it runs and puts its change in them before the next one
@@ -119,19 +124,22 @@ impl Workspace {
         }
     }
 
-    /// A switch asked for: its workspace becomes the current one, in memory
-    /// and on disk. Runs once the flush is done, before the vault opens.
-    fn apply_switch(&mut self, cx: &mut Context<Self>) {
+    /// A switch asked for: its workspace becomes the current one, on disk
+    /// and then in memory ([`write_registry`]). Runs once the flush is done,
+    /// and the vault opens once the returned write is done. Its name comes
+    /// back with it, for the log.
+    fn apply_switch(
+        &mut self,
+    ) -> Option<(
+        String,
+        impl std::future::Future<Output = RegistryWrite<()>> + use<>,
+    )> {
         let (Some(name), Some(settings)) = (self.switch_to.take(), self.settings.clone()) else {
-            return;
+            return None;
         };
-        {
-            let mut settings = settings.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(config) = settings.workspace_config.as_mut() {
-                config.global.current_workspace = name;
-            }
-        }
-        self.persist_settings(cx);
+        let target = name.clone();
+        let write = write_switch(self.store.clone(), settings, target);
+        Some((name, write))
     }
 
     /// Persist the shared settings ([module docs](self)): off the UI
@@ -278,8 +286,26 @@ impl Workspace {
                 }
             }
             loop {
-                this.update(cx, |workspace, cx| workspace.apply_switch(cx))
-                    .ok();
+                let switch = this
+                    .update(cx, |workspace, _| workspace.apply_switch())
+                    .ok()
+                    .flatten();
+                if let Some((name, write)) = switch {
+                    // A failure changes nothing in memory. The window keeps
+                    // its own current workspace, and that vault opens again.
+                    let failed = match write.await {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(e.to_string()),
+                        Err(e) => Some(e),
+                    };
+                    if let Some(e) = failed {
+                        tracing::warn!("could not switch to '{name}': {e}");
+                        this.update(cx, |workspace, cx| {
+                            workspace.flash_error(format!("Couldn't switch to {name}: {e}"), cx)
+                        })
+                        .ok();
+                    }
+                }
                 let settings = settings.clone();
                 let opened = tokio::spawn(async move {
                     let name = settings
@@ -332,7 +358,7 @@ impl Workspace {
                 failure = Some((group, problem));
             }
         }
-        let Some((group, problem)) = failure else {
+        let Some((group, failure)) = failure else {
             // Typing stays blocked until the new vault is in.
             return true;
         };
@@ -350,10 +376,13 @@ impl Workspace {
             .host_in(group)
             .and_then(|h| h.note.clone())
             .map_or_else(|| "the note".to_string(), |n| n.to_string());
-        self.flash_error(
-            format!("Couldn't save {note}: {problem}. The workspace was not changed."),
-            cx,
-        );
+        // A save conflict asks in the modal instead.
+        if let Some(problem) = self.problem_unless_conflict(group, failure, cx) {
+            self.flash_error(
+                format!("Couldn't save {note}: {problem}. The workspace was not changed."),
+                cx,
+            );
+        }
         // An open that waited for the flush goes now.
         self.file_op_ended(cx);
         false
@@ -495,6 +524,64 @@ impl Workspace {
         self.status = Status::default();
         self.closing = Closing::Open;
     }
+}
+
+/// A registry change ([module docs](self)) to `store`: `change` applied to
+/// the registry of the config file, read again from disk, and written
+/// ([`kimun_notes::settings::update_registry_at`]). Then the shared
+/// `settings` take the registry as written, keeping the workspace the window
+/// has open ([`AppSettings::take_written_registry`]). Off the UI thread, in the
+/// write's turn ([`SETTINGS_WRITE`]), so it never runs between the read and
+/// the write of [`write_settings`].
+///
+/// Resolves to the change's answer, or to the reason the write failed. A
+/// refused change or a failed write changes nothing, on disk or in memory.
+///
+/// Must be called with the tokio runtime entered (the write starts at once).
+pub(super) fn write_registry<T: Send + 'static>(
+    store: LayoutStore,
+    settings: SharedSettings,
+    change: impl FnOnce(&mut WorkspaceRegistry) -> Result<T, RegistryError> + Send + 'static,
+) -> impl std::future::Future<Output = RegistryWrite<T>> + 'static {
+    write_registry_as(store, settings, change, false)
+}
+
+/// [`write_registry`] for a switch to `name`. The window then takes `name`
+/// as its own current workspace, also when the disk pointed there already
+/// ([`kimun_notes::settings::WrittenRegistry::as_switch`]).
+pub(super) fn write_switch(
+    store: LayoutStore,
+    settings: SharedSettings,
+    name: String,
+) -> impl std::future::Future<Output = RegistryWrite<()>> + 'static {
+    write_registry_as(store, settings, move |r| r.switch(&name), true)
+}
+
+/// [`write_registry`], with `switch` set when the change is a switch that
+/// this window made.
+fn write_registry_as<T: Send + 'static>(
+    store: LayoutStore,
+    settings: SharedSettings,
+    change: impl FnOnce(&mut WorkspaceRegistry) -> Result<T, RegistryError> + Send + 'static,
+    switch: bool,
+) -> impl std::future::Future<Output = RegistryWrite<T>> + 'static {
+    let write = crate::tasks::blocking(move || {
+        let _one_at_a_time = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        let current = settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+        match store.update_registry(&current, change) {
+            Ok((value, written)) => {
+                let written = if switch { written.as_switch() } else { written };
+                settings
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_written_registry(written);
+                Ok(Ok(value))
+            }
+            Err(RegistryUpdateError::Registry(e)) => Ok(Err(e)),
+            Err(RegistryUpdateError::Settings(e)) => Err(e.to_string()),
+        }
+    });
+    async move { write.await.and_then(|result| result) }
 }
 
 /// Hand the store of remote images the allowed hosts of `settings`. The

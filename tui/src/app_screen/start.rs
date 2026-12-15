@@ -332,16 +332,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn on_enter_case_conflict_sends_vault_indexed_conflict() {
-        use kimun_core::VaultConfig;
-
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join("note.md"), "a").unwrap();
         std::fs::write(tmp.path().join("Note.md"), "b").unwrap();
 
         let vault = Arc::new(
-            NoteVault::new(VaultConfig::new(crate::test_support::sys(tmp.path())))
-                .await
-                .unwrap(),
+            NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+                tmp.path(),
+            )))
+            .await
+            .unwrap(),
         );
         let (tx, mut rx) = unbounded_channel::<AppMessage>();
         let mut screen = StartScreen::new(shared_defaults(), Some(vault));

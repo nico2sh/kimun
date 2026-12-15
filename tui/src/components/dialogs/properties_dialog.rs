@@ -175,7 +175,7 @@ impl PropertiesDialog {
         tx.send(AppMessage::CloseOverlay).ok();
         tx.send(AppMessage::FollowLink {
             target,
-            kind: kimun_core::note::scan::LinkSpanKind::WikiLink,
+            kind: kimun_core::toolkit::scan::LinkSpanKind::WikiLink,
         })
         .ok();
     }
@@ -1422,7 +1422,7 @@ mod tests {
                 AppMessage::FollowLink { target, kind } => {
                     assert!(matches!(
                         kind,
-                        kimun_core::note::scan::LinkSpanKind::WikiLink
+                        kimun_core::toolkit::scan::LinkSpanKind::WikiLink
                     ));
                     Some(target.clone())
                 }

@@ -21,13 +21,14 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use kimun_core::note::scan::Footnotes;
+use kimun_core::toolkit::scan::Footnotes;
 use kimun_notes::logic::editor::footnote::note_footnotes;
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::{
-    ChunkPlan, Facet, NoteDetails, NoteFacets, NotePlan, Reveal, in_view_counts, merge_entries,
-    note_facets, plan_collection, reveal, reveal_gap, select_collection,
+use kimun_core::note::NoteDetails;
+use kimun_core::toolkit::{
+    ChunkPlan, Facet, NoteFacets, NotePlan, Reveal, in_view_counts, merge_entries, note_facets,
+    plan_collection, reveal, reveal_gap, select_collection,
 };
 
 /// A note handed to a collection view: where it is, its title and its text.
@@ -405,7 +406,7 @@ pub(crate) fn chunk_plan<'a>(
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
-    use kimun_core::note::FacetKind;
+    use kimun_core::toolkit::FacetKind;
 
     fn members(texts: &[&str]) -> Members {
         Members::new(

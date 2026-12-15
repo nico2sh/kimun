@@ -1,4 +1,4 @@
-use kimun_core::note::scan::{FootnoteSpan, line_list_marker};
+use kimun_core::toolkit::scan::{FootnoteSpan, line_list_marker};
 use pulldown_cmark::{HeadingLevel, Options, Tag};
 use unicode_segmentation::UnicodeSegmentation;
 

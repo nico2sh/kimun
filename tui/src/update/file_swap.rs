@@ -1,5 +1,8 @@
 //! Replacing a few files together, with undo.
 //!
+//! Moved here from core: the updater replaces the app's own binaries, which is
+//! host work with no vault content (design/adr/0093).
+//!
 //! The desktop app updates itself and the terminal app that comes with it in
 //! one step (design/adr/0080). Either both files change or neither does, so
 //! each file is staged first, then moved into place, and the old one is kept
@@ -10,11 +13,18 @@
 //! it replaced). A running Windows executable cannot be removed, but it can
 //! be renamed, so the old file is renamed aside and removed later, best
 //! effort. A `.old` that is still there from an earlier swap is removed first.
+//!
+//! Every rename goes through [`kimun_core::system::move_file`], which waits out
+//! a short-lived lock on Windows (a virus scanner opens a new executable as
+//! soon as it is written). The cross-volume fallback of `move_file` never runs
+//! here, since each rename stays in one folder.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::{make_executable, remove_file, replace_atomically, retry_while_locked, SystemError};
+use kimun_core::system::{SystemError, move_file, remove_file, replace_atomically};
+
+use super::platform::{io_error, make_executable};
 
 /// The suffix of a staged file, next to its target.
 const NEW_SUFFIX: &str = ".new";
@@ -62,7 +72,7 @@ impl FileSwap {
     /// to its target, and a target that did not exist before is removed.
     /// Every target is tried; the first failure is returned.
     pub fn undo(self) -> Result<(), SystemError> {
-        restore(&self.done, &mut rename_waiting)
+        restore(&self.done, &mut move_file)
     }
 }
 
@@ -83,20 +93,14 @@ impl FileSwap {
 /// crash between the two renames of a target leaves its only copy at
 /// `<target>.old`, and the next swap removes that file before it starts.
 pub fn swap_files(entries: &[(&Path, SwapContent<'_>)]) -> Result<FileSwap, SystemError> {
-    swap_files_with(entries, rename_waiting)
-}
-
-/// A rename that waits out a short-lived lock: on Windows a virus scanner
-/// opens a new executable as soon as it is written.
-fn rename_waiting(from: &Path, to: &Path) -> std::io::Result<()> {
-    retry_while_locked("swap", from, || std::fs::rename(from, to))
+    swap_files_with(entries, move_file)
 }
 
 /// [`swap_files`] with the rename that moves files, the seam for the tests
 /// that make a rename fail.
 fn swap_files_with(
     entries: &[(&Path, SwapContent<'_>)],
-    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut rename: impl FnMut(&Path, &Path) -> Result<(), SystemError>,
 ) -> Result<FileSwap, SystemError> {
     debug_assert!(
         entries
@@ -148,12 +152,12 @@ fn stage(new: &Path, content: SwapContent<'_>) -> Result<(), SystemError> {
 
 #[cfg(unix)]
 fn link(points_to: &Path, at: &Path) -> Result<(), SystemError> {
-    std::os::unix::fs::symlink(points_to, at).map_err(|e| SystemError::io("link", at, e))
+    std::os::unix::fs::symlink(points_to, at).map_err(|e| io_error("link", at, e))
 }
 
 #[cfg(not(unix))]
 fn link(_points_to: &Path, at: &Path) -> Result<(), SystemError> {
-    Err(SystemError::io(
+    Err(io_error(
         "link",
         at,
         std::io::Error::new(
@@ -169,7 +173,7 @@ fn link(_points_to: &Path, at: &Path) -> Result<(), SystemError> {
 fn move_into_place(
     target: &Path,
     new: &Path,
-    rename: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    rename: &mut impl FnMut(&Path, &Path) -> Result<(), SystemError>,
     done: &mut Vec<Swapped>,
 ) -> Result<(), SystemError> {
     let old = sibling(target, OLD_SUFFIX);
@@ -179,30 +183,26 @@ fn move_into_place(
     let stale = remove_file(&old).err();
     let existed = exists(target)?;
     if existed {
-        rename(target, &old).map_err(|e| match stale {
-            Some(stale) => stale,
-            None => SystemError::locked_or_io("swap", target, e),
-        })?;
+        rename(target, &old).map_err(|e| stale.unwrap_or(e))?;
     }
     done.push(Swapped {
         target: target.to_path_buf(),
         existed,
     });
-    rename(new, target).map_err(|e| SystemError::locked_or_io("swap", target, e))
+    rename(new, target)
 }
 
 /// Undo `done` in reverse order. Every target is tried; the first failure is
 /// returned.
 fn restore(
     done: &[Swapped],
-    rename: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    rename: &mut impl FnMut(&Path, &Path) -> Result<(), SystemError>,
 ) -> Result<(), SystemError> {
     let mut first = None;
     for swapped in done.iter().rev() {
         let result = if swapped.existed {
             let old = sibling(&swapped.target, OLD_SUFFIX);
             rename(&old, &swapped.target)
-                .map_err(|e| SystemError::locked_or_io("restore", &swapped.target, e))
         } else {
             remove_file(&swapped.target)
         };
@@ -218,7 +218,7 @@ fn exists(path: &Path) -> Result<bool, SystemError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(SystemError::io("inspect", path, e)),
+        Err(e) => Err(io_error("inspect", path, e)),
     }
 }
 
@@ -322,10 +322,10 @@ mod tests {
                 if from.to_string_lossy().ends_with(NEW_SUFFIX) {
                     into_place.set(into_place.get() + 1);
                     if into_place.get() == 2 {
-                        return Err(std::io::Error::other("disk gone"));
+                        return Err(io_error("move", from, std::io::Error::other("disk gone")));
                     }
                 }
-                std::fs::rename(from, to)
+                move_file(from, to)
             },
         )
         .map(|_| ())
@@ -414,9 +414,11 @@ mod tests {
         let swap = swap_files(&[(link.as_path(), SwapContent::Bytes(b"new"))]).unwrap();
         assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(std::fs::read(&link).unwrap(), b"new");
-        assert!(std::fs::symlink_metadata(old_of(&link))
-            .unwrap()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(old_of(&link))
+                .unwrap()
+                .is_symlink()
+        );
         assert_eq!(std::fs::read(&real).unwrap(), b"the linked file");
 
         swap.undo().unwrap();

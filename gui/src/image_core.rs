@@ -18,8 +18,8 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::scan::link_target_filename;
-use kimun_core::note::{
+use kimun_core::toolkit::scan::link_target_filename;
+use kimun_core::toolkit::{
     FoundEmbed, ImageEmbed, RemoteImageEmbed, all_image_embeds, resolve_image_embed,
 };
 
@@ -539,9 +539,9 @@ mod tests {
     // ---- Remote embeds ------------------------------------------------------
 
     use gpui_kit::TestAppContext;
-    use kimun_core::ImageCache;
-    use kimun_core::note::RemoteImageEmbed;
     use kimun_core::system::SystemPath;
+    use kimun_core::toolkit::ImageCache;
+    use kimun_core::toolkit::RemoteImageEmbed;
 
     use crate::remote_image::{FetchFailure, RemoteState, fetch_count, set_cache};
 
@@ -572,7 +572,7 @@ mod tests {
             alt: alt.into(),
             title: title.map(str::to_string),
             url: url.into(),
-            host: kimun_core::note::host_of(url).unwrap(),
+            host: kimun_core::toolkit::host_of(url).unwrap(),
             secure: url.starts_with("https://"),
         })
     }

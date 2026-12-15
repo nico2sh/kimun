@@ -27,7 +27,10 @@
 //!   (the file is gone or elsewhere; a save would recreate it), the editor
 //!   Panel says what happened, and FILES shows where it was (or went).
 //! - **Untouched.** Anything else leaves the open note, its edits and its
-//!   tick alone; FILES refreshes.
+//!   tick alone; FILES refreshes. A rename or move is the exception: core
+//!   rewrites the links in every note that links to the entry, so every
+//!   open note is flushed before it, as above, and reloaded clean after it.
+//!   Else the next save of a rewritten note would report a false conflict.
 //!
 //! **One at a time.** While an operation runs its dialog's confirm is
 //! disabled and another request is ignored; saves, the tick and opening
@@ -42,7 +45,7 @@ use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::FileOp;
 use kimun_notes::logic::nav::DrawerView;
 use kimun_notes::logic::session::{
-    FlushRequest, FlushResult, NoteRead, ReadRequest, RenameOutcome,
+    FlushRequest, FlushResult, NoteRead, ReadRequest, ReloadOutcome, ReloadStep, RenameOutcome,
 };
 use tokio::task::JoinError;
 
@@ -73,6 +76,12 @@ impl FileOpRequest {
             FileOpRequest::Delete(path) => path,
             FileOpRequest::Rename { from, .. } | FileOpRequest::Move { from, .. } => from,
         }
+    }
+
+    /// Whether core rewrites links in other notes: a rename or a move
+    /// rewrites every note that links to the entry.
+    fn rewrites_links(&self) -> bool {
+        !matches!(self, FileOpRequest::Delete(_))
     }
 
     /// "Nothing was …", for a refusal.
@@ -319,14 +328,32 @@ impl Workspace {
         };
         let vault = host.session.vault().clone();
         // Every group whose note the operation names, or a folder holding it
-        // (the open notes it touches), the active one first.
+        // (the open notes it touches), the active one first. A rename or a
+        // move touches every open note: core rewrites the links in each note
+        // that links to the entry, and each open note is reloaded after it.
+        // Not a group that shows an attachment: its note was flushed when
+        // the attachment opened, and there is no note text to reload.
         let touched: Vec<GroupId> = self
             .group_ids_active_first()
             .into_iter()
             .filter(|group| {
+                let shows_editor = self.state(*group).is_some_and(|s| s.attachment.is_none());
                 self.host_in(*group).is_some_and(|h| {
-                    h.note.is_some() && h.session.affects_open_note(request.from())
+                    h.note.is_some()
+                        && (h.session.affects_open_note(request.from())
+                            || (request.rewrites_links() && shows_editor))
                 })
+            })
+            .collect();
+        // The touched notes that the operation does not name: after a rename
+        // or a move they take the disk text, which core may have rewritten.
+        // Else their next save would report a false conflict.
+        let rewritten: Vec<GroupId> = touched
+            .iter()
+            .copied()
+            .filter(|group| {
+                self.host_in(*group)
+                    .is_some_and(|h| !h.session.affects_open_note(request.from()))
             })
             .collect();
         let mut flushes = Vec::new();
@@ -387,6 +414,20 @@ impl Workspace {
             }
             let run = request.clone();
             let result = tasks::joined(tokio::spawn(async move { run.run(&vault).await })).await;
+            // Before the rest follows the operation, so that nothing else
+            // (an attachment that follows it) finds these notes held.
+            if result.is_ok() && !rewritten.is_empty() {
+                let reloads = this
+                    .update(cx, |workspace, cx| {
+                        workspace.begin_link_reloads(&rewritten, cx)
+                    })
+                    .unwrap_or_default();
+                if !reloads.is_empty() {
+                    let read = run_all_reads(reloads).await;
+                    this.update(cx, |workspace, cx| workspace.finish_link_reloads(read, cx))
+                        .ok();
+                }
+            }
             let reads = this
                 .update_in(cx, |workspace, window, cx| {
                     workspace.file_op_finished(result, touched, window, cx)
@@ -423,25 +464,25 @@ impl Workspace {
                 failure = Some((group, problem));
             }
         }
-        let Some((group, problem)) = failure else {
+        let Some((group, failure)) = failure else {
             return true;
         };
         let note = self.note_name_in(group);
-        self.file_op_failed(
-            format!("Couldn't save {note}: {problem}. Nothing was {past}."),
-            &touched,
-            window,
-            cx,
-        );
+        // A save conflict asks in the modal, which takes the dialog's place.
+        let error = self
+            .problem_unless_conflict(group, failure, cx)
+            .map(|problem| format!("Couldn't save {note}: {problem}. Nothing was {past}."));
+        self.file_op_failed(error, &touched, window, cx);
         false
     }
 
     /// The operation was refused or failed: nothing changed on disk. The
     /// open notes it `touched` get their tick and their keyboard back, the
-    /// dialog says why (a flash when it is gone).
+    /// dialog says why (a flash when it is gone). No `error`: something
+    /// else says why (the conflict modal).
     fn file_op_failed(
         &mut self,
-        error: String,
+        error: Option<String>,
         touched: &[GroupId],
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -452,8 +493,8 @@ impl Workspace {
         }
         self.file_task = None;
         if modal::dialog_open(window, cx) {
-            self.set_file_status(false, Some(error), cx);
-        } else {
+            self.set_file_status(false, error, cx);
+        } else if let Some(error) = error {
             self.flash_error(error, cx);
         }
         self.file_op_ended(cx);
@@ -480,7 +521,7 @@ impl Workspace {
                 report.op
             }
             Err(error) => {
-                self.file_op_failed(error, &touched, window, cx);
+                self.file_op_failed(Some(error), &touched, window, cx);
                 return Vec::new();
             }
         };
@@ -495,7 +536,20 @@ impl Workspace {
         self.facet_file_op(&op, cx);
         self.relist_inline_images(cx);
         let active = self.layout.active_group();
-        if !touched.contains(&active) {
+        let moved_from = match &op {
+            FileOp::Renamed { from, .. } | FileOp::Moved { from, .. } => Some(from.clone()),
+            _ => None,
+        };
+        // The active note itself, or a folder holding it, follows or goes,
+        // and loads its counts there. Any other note's counts can change.
+        let active_affected = touched.contains(&active)
+            && match &moved_from {
+                Some(from) => self
+                    .host_in(active)
+                    .is_some_and(|h| h.session.affects_open_note(from)),
+                None => true,
+            };
+        if !active_affected {
             self.refresh_note_counts();
         }
         if touched.is_empty() {
@@ -534,7 +588,8 @@ impl Workspace {
             self.say_note_gone(title, detail, dir, window, cx);
         }
         // A touched note neither followed nor gone (the operation did not
-        // reach it after all) gets its tick and its keyboard back.
+        // reach it after all, or only rewrote its links, which it reloaded
+        // already) gets its tick and its keyboard back.
         for group in &touched {
             let following = reads.iter().any(|(g, _)| g == group);
             if !following && self.host_in(*group).is_some_and(|h| h.note.is_some()) {
@@ -661,6 +716,73 @@ impl Workspace {
         for state in self.groups.values() {
             if let Some(facet) = &state.facet {
                 facet.update(cx, |view, cx| view.refresh_images(cx));
+            }
+        }
+    }
+
+    /// The reads of the clean notes of `groups`, which a rename or a move
+    /// may have rewritten ([`Self::finish_link_reloads`]). They were flushed
+    /// before the operation, and their input is blocked until it ends.
+    fn begin_link_reloads(
+        &mut self,
+        groups: &[GroupId],
+        cx: &mut Context<Self>,
+    ) -> Vec<(GroupId, ReadRequest)> {
+        let mut reads = Vec::new();
+        for group in groups {
+            let Some(state) = self.groups.get_mut(group) else {
+                continue;
+            };
+            let Some(host) = state.notes.as_mut() else {
+                continue;
+            };
+            let path = host.session.path().clone();
+            if let ReloadStep::Read(read) = host
+                .session
+                .begin_reload(&path, Some(&state.editor.read(cx).editor))
+            {
+                reads.push((*group, read));
+            }
+        }
+        reads
+    }
+
+    /// The reads of [`Self::begin_link_reloads`] landed: each buffer takes
+    /// the disk text, clean. A failed read says that the buffer is stale.
+    fn finish_link_reloads(
+        &mut self,
+        reads: Vec<(GroupId, Result<NoteRead, JoinError>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.layout.active_group();
+        for (group, read) in reads {
+            let Some(state) = self.groups.get_mut(&group) else {
+                continue;
+            };
+            let Some(host) = state.notes.as_mut() else {
+                continue;
+            };
+            let outcome = match read {
+                Ok(read) => state.editor.update(cx, |view, cx| {
+                    let outcome = host.session.finish_reload(read, Some(&mut view.editor));
+                    view.preedit = None;
+                    cx.notify();
+                    outcome
+                }),
+                Err(e) => {
+                    tracing::error!("reloading the note failed to finish: {e}");
+                    ReloadOutcome::Failed
+                }
+            };
+            match outcome {
+                ReloadOutcome::Failed => self.flash_error(super::properties::RELOAD_FAILED, cx),
+                ReloadOutcome::Reloaded => {
+                    self.refresh_note_properties_in(group);
+                    if group == active {
+                        self.outline_saved(cx);
+                    }
+                }
+                ReloadOutcome::NotOpen | ReloadOutcome::KeptDirty => {}
             }
         }
     }

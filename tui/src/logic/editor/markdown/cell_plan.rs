@@ -11,7 +11,7 @@
 use super::runs::LIST_BULLET;
 use super::table::{Align, TableGrid, TableRow, TableRowRole};
 use super::{ImagePlaceholder, ParsedLine, RowFacts, cluster_width_at};
-use kimun_core::note::scan::{Container, container_prefix};
+use kimun_core::toolkit::scan::{Container, container_prefix};
 use unicode_segmentation::{Graphemes, UnicodeSegmentation};
 
 /// How a row draws as a whole.

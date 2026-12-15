@@ -573,22 +573,6 @@ fn remove_empty_dir_removes_only_an_empty_one() {
 }
 
 #[test]
-fn make_executable_is_ok_on_every_host() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let file = dir.path().join("kimun");
-    std::fs::write(&file, b"#!/bin/sh\n").unwrap();
-
-    make_executable(&file).unwrap();
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o755, "got {:o}", mode & 0o777);
-    }
-}
-
-#[test]
 fn move_file_moves_within_a_volume() {
     let dir = tempfile::TempDir::new().unwrap();
     let from = dir.path().join("a.txt");
@@ -750,12 +734,6 @@ fn create_dir_returns_an_absolute_normalized_path() {
         !created.as_path().to_string_lossy().contains("/./"),
         "got {created}"
     );
-}
-
-#[test]
-fn exe_name_follows_the_host() {
-    assert_eq!(exe_name_for(Host::Unix, "nvim"), "nvim");
-    assert_eq!(exe_name_for(Host::Windows, "nvim"), "nvim.exe");
 }
 
 #[test]

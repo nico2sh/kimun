@@ -18,7 +18,7 @@ async fn vault() -> (TempDir, NoteVault) {
     let declaration =
         WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
     write_wiki_declaration(&ws, &declaration).await.unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }
@@ -726,15 +726,15 @@ async fn wiki_check_accepts_the_parent_page_of_a_split() {
 fn regroup_paths_follow_the_group_naming_rule() {
     let folder = VaultPath::new("/wiki/bees");
     assert_eq!(
-        crate::group_page_path(&folder),
+        crate::wiki::group_page_path(&folder),
         VaultPath::note_path_from("/wiki/bees/bees")
     );
     assert_eq!(
-        crate::regroup_target(&folder, &VaultPath::note_path_from("/wiki/hive")),
+        crate::wiki::regroup_target(&folder, &VaultPath::note_path_from("/wiki/hive")),
         VaultPath::note_path_from("/wiki/bees/hive")
     );
     assert_eq!(
-        crate::split_parent_target(&VaultPath::note_path_from("/wiki/insects/insects")),
+        crate::wiki::split_parent_target(&VaultPath::note_path_from("/wiki/insects/insects")),
         VaultPath::note_path_from("/wiki/insects")
     );
 }
@@ -798,7 +798,7 @@ async fn vault_with_inner_sources() -> (TempDir, NoteVault) {
     let declaration =
         WikiDeclaration::with_folders(&VaultPath::new("/wiki/sources"), &VaultPath::new("/wiki"));
     write_wiki_declaration(&ws, &declaration).await.unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }

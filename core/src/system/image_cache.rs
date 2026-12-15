@@ -12,7 +12,7 @@ use twox_hash::XxHash64;
 
 use super::{app_dir, ensure_dir, read_dir, remove_file, replace_atomically};
 use super::{SystemError, SystemPath};
-use crate::note::normalize_image_url;
+use crate::note::image_embed::normalize_image_url;
 
 /// The most bytes the cache keeps. A save over this removes the oldest copies.
 pub const IMAGE_CACHE_CAP: u64 = 200 * 1024 * 1024;

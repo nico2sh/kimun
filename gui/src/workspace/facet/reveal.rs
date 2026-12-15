@@ -6,7 +6,7 @@
 //! Tab into the column enters at piece 0, Shift+Tab at the last piece.
 
 use gpui_kit::{Context, Pixels, Window, point, px};
-use kimun_core::note::GAP_SHOW_ALL_MAX;
+use kimun_core::toolkit::GAP_SHOW_ALL_MAX;
 
 use super::FacetView;
 use super::body::{PieceGaps, count_in_up_row, to_px};

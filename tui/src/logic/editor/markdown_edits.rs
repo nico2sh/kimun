@@ -11,7 +11,7 @@
 //! vim Visual selection includes, and what an edit owes it afterwards (the
 //! selection mirror, the typing run, the outcome drain). None of that is here.
 
-use kimun_core::note::scan::line_list_marker;
+use kimun_core::toolkit::scan::line_list_marker;
 
 use super::rope_buffer::{CursorMove, RopeBuffer};
 use crate::logic::text_action::TextAction;

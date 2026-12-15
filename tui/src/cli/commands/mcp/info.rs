@@ -65,15 +65,16 @@ async fn wiki_lines(vault: &NoteVault) -> String {
 mod tests {
     use super::*;
     use crate::cli::commands::mcp::KimunHandler;
-    use kimun_core::VaultConfig;
     use kimun_core::nfs::VaultPath;
     use rmcp::model::RawContent;
     use tempfile::TempDir;
 
     async fn open_vault(dir: &TempDir) -> NoteVault {
-        let vault = NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-            .await
-            .unwrap();
+        let vault = NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+            dir.path(),
+        )))
+        .await
+        .unwrap();
         vault.validate_and_init().await.unwrap();
         vault
     }

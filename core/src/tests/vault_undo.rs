@@ -16,9 +16,7 @@ async fn vault(declared: bool) -> (TempDir, NoteVault) {
             WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
         write_wiki_declaration(&ws, &d).await.unwrap();
     }
-    let vault = NoteVault::new(VaultConfig::new(ws).with_backup(false))
-        .await
-        .unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }
@@ -413,7 +411,7 @@ async fn the_last_record_survives_a_new_handle() {
     let rec = run(&vault, &[append(&a, "a2"), create(&p("n"), "new")]).await;
     vault.save_undo_record(&rec).await.unwrap();
 
-    let again = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let again = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     assert_eq!(again.load_undo_record().await.unwrap(), Some(rec));

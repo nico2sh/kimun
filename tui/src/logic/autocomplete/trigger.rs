@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use kimun_core::note::scan::{
+use kimun_core::toolkit::scan::{
     ExclusionZones, is_inside_code_link_or_frontmatter, is_inside_exclusion_zone,
     is_tag_at_word_boundary, is_tag_name_char, is_tag_name_separator, tag_name_end,
 };
@@ -49,7 +49,7 @@ pub struct TriggerContext {
 /// wikilink target (`[[…|`) or an open hashtag word (`#…`). Returns `None`
 /// otherwise — including when the cursor is inside a code span, fenced
 /// block, frontmatter, or already-closed wikilink/markdown link (delegated
-/// to `kimun_core::note::scan::is_inside_exclusion_zone`).
+/// to `kimun_core::toolkit::scan::is_inside_exclusion_zone`).
 ///
 /// Disambiguation rules in play:
 /// - **Hashtag vs. Markdown header**: a `#` at the start of a line only
@@ -793,12 +793,12 @@ mod tests {
                 if c.kind != TriggerKind::Hashtag
                     || c.query.is_empty()
                     || c.query
-                        .ends_with(kimun_core::note::scan::is_tag_name_separator)
+                        .ends_with(kimun_core::toolkit::scan::is_tag_name_separator)
                 {
                     continue;
                 }
                 let hash = c.replace_range.start - 1;
-                let m = kimun_core::note::scan::label_matches(text)
+                let m = kimun_core::toolkit::scan::label_matches(text)
                     .find(|m| m.byte_start == hash)
                     .unwrap_or_else(|| panic!("{text:?} at {cursor}: popup open but no tag"));
                 assert!(m.name.starts_with(&c.query), "{text:?} at {cursor}");

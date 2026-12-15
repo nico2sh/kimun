@@ -12,7 +12,7 @@ use gpui_kit::{
     Div, InteractiveElement as _, ParentElement as _, Rgba, Role, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, div, rems,
 };
-use kimun_core::note::FacetKind;
+use kimun_core::toolkit::FacetKind;
 use kimun_notes::logic::facet_bar::Pill;
 use kimun_notes::logic::nav::DrawerView;
 use kimun_notes::settings::themes::Theme;

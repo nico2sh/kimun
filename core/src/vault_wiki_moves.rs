@@ -279,7 +279,7 @@ impl NoteVault {
 
 /// The per-note locks of the notes a move rewrites. Each guard holds one
 /// note still, at its path before or after the move.
-type NoteGuards = Vec<tokio::sync::OwnedMutexGuard<()>>;
+type NoteGuards = Vec<async_lock::MutexGuardArc<()>>;
 
 /// The rewrites [`NoteVault::lock_source_rewrites`] made ready for a move:
 /// each note's path before and after the move and its new text, and the

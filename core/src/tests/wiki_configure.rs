@@ -11,7 +11,7 @@ use tempfile::TempDir;
 async fn empty_vault() -> (TempDir, NoteVault) {
     let dir = TempDir::new().unwrap();
     let ws = crate::system::sys(dir.path());
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }
@@ -77,9 +77,10 @@ async fn configure_moves_the_protection_to_the_new_sources_folder() {
     d.sources = "/raw".to_string();
     vault.wiki_configure(d).await.unwrap();
     vault.create_note(&new_note, "new").await.unwrap();
-    let protected = NoteVault::new(
-        VaultConfig::new(crate::system::sys(dir.path())).with_protected_sources(true),
-    )
+    let protected = NoteVault::new(VaultConfig {
+        origin: crate::EditOrigin::Automated,
+        ..VaultConfig::for_test(crate::system::sys(dir.path()))
+    })
     .await
     .unwrap();
     protected.save_note(&old_note, "changed").await.unwrap();

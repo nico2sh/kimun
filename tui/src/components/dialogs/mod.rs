@@ -12,6 +12,7 @@ pub use pinned_notes_dialog::PinnedNotesDialog;
 pub use properties_dialog::PropertiesDialog;
 pub use quick_note_modal::QuickNoteModal;
 pub use rename_dialog::RenameDialog;
+pub use save_conflict_dialog::SaveConflictDialog;
 pub use save_search_dialog::SaveSearchDialog;
 pub use sort_dialog::SortDialog;
 pub use theme_picker::ThemePickerDialog;
@@ -128,6 +129,7 @@ pub mod pinned_notes_dialog;
 pub mod properties_dialog;
 pub mod quick_note_modal;
 pub mod rename_dialog;
+pub mod save_conflict_dialog;
 pub mod save_search_dialog;
 pub mod sort_dialog;
 pub mod theme_picker;
@@ -153,6 +155,7 @@ pub enum ActiveDialog {
     UpdateAvailable(UpdateAvailableDialog),
     Info(InfoDialog),
     Properties(PropertiesDialog),
+    SaveConflict(SaveConflictDialog),
 }
 
 impl ActiveDialog {
@@ -177,6 +180,7 @@ impl ActiveDialog {
             ActiveDialog::UpdateAvailable(d) => d,
             ActiveDialog::Info(d) => d,
             ActiveDialog::Properties(d) => d,
+            ActiveDialog::SaveConflict(d) => d,
         }
     }
 
@@ -292,6 +296,14 @@ impl ActiveDialog {
         tx: &AppTx,
     ) -> Self {
         ActiveDialog::Properties(PropertiesDialog::new(path, vault, key_bindings, tx))
+    }
+
+    /// The choice a refused save of `path` asks for (ADR 0091).
+    pub fn save_conflict(
+        kind: crate::logic::session::SaveConflict,
+        path: &kimun_core::nfs::VaultPath,
+    ) -> Self {
+        ActiveDialog::SaveConflict(SaveConflictDialog::new(kind, path))
     }
 
     pub fn file_ops_menu(path: kimun_core::nfs::VaultPath) -> Self {
@@ -454,6 +466,13 @@ impl Overlay for ActiveDialog {
 
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
         <Self as Component>::render(self, f, area, theme, true);
+    }
+
+    fn save_conflict(&self) -> Option<crate::logic::session::SaveConflict> {
+        match self {
+            ActiveDialog::SaveConflict(d) => Some(d.kind()),
+            _ => None,
+        }
     }
 }
 

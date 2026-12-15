@@ -183,7 +183,7 @@ pub(crate) mod testing {
 
     /// The release's names: `./` first on Unix, as `tar -C dir .` writes them.
     pub(crate) fn root(name: &str) -> String {
-        let name = kimun_core::system::exe_name_for(kimun_core::system::HOST, name);
+        let name = crate::update::platform::exe_name_for(kimun_core::system::HOST, name);
         if cfg!(windows) {
             name
         } else {

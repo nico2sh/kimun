@@ -1,8 +1,8 @@
 //! Host-scoped paths and file operations: the machine kimün runs on.
 //!
-//! Sibling of [`nfs`], and the split between them is the whole
+//! Sibling of [`nfs`](mod@crate::nfs), and the split between them is the whole
 //! point. `nfs` is **vault-scoped** — it addresses notes with
-//! [`VaultPath`] inside one workspace directory. This
+//! [`VaultPath`](struct@crate::nfs::VaultPath) inside one workspace directory. This
 //! module is **host-scoped**: the home directory, the app's own directories,
 //! and the file operations that carry OS-specific knowledge (verbatim paths,
 //! cross-volume moves, atomic replace). Everything else in the workspace goes
@@ -18,17 +18,16 @@
 //!   convention or by comment: the type cannot be constructed otherwise, so
 //!   "did anybody resolve this?" stops being a question callers can get wrong.
 //! - [`Host`] makes the platform a *value* where the rule is pure policy
-//!   (directory layout, error classification, executable naming), so both
+//!   (directory layout, error classification), so both
 //!   branches compile and are tested on every platform. Rules that need the
 //!   OS itself — `std::path` parses per target — stay behind `cfg` and are
 //!   verified on that OS's CI leg.
 
-mod file_swap;
-pub use file_swap::{swap_files, FileSwap, SwapContent};
-mod folder_install;
-pub use folder_install::{install_files, FolderInstall};
-mod image_cache;
-pub use image_cache::{image_extension, ImageCache, IMAGE_CACHE_CAP};
+// Toolkit code (design/adr/0093): only Kimün's own apps cache images, so the
+// `toolkit` feature removes the cache from the build. Re-exported by
+// `crate::toolkit`.
+#[cfg(feature = "toolkit")]
+pub(crate) mod image_cache;
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -450,7 +449,7 @@ fn home_from<const N: usize>(
 ///
 /// Takes both as parameters so the layout rule is testable for either host
 /// from either host — the whole reason [`Host`] is a value.
-pub fn app_dir_under(home: &SystemPath, host: Host) -> SystemPath {
+pub(crate) fn app_dir_under(home: &SystemPath, host: Host) -> SystemPath {
     match host {
         // `~/.config/<app>`, the XDG-shaped location this app has always used
         // on unix — including macOS, where moving it to
@@ -585,7 +584,7 @@ pub fn create_dir<P: AsRef<Path>>(path: P) -> Result<SystemPath, SystemError> {
 ///
 /// Selected by `host` rather than by `cfg`, like [`is_cross_device_for`], so
 /// both answers are exercised from whichever platform runs the suite.
-pub fn is_locked_for(host: Host, err: &std::io::Error) -> bool {
+pub(crate) fn is_locked_for(host: Host, err: &std::io::Error) -> bool {
     match host {
         Host::Unix => false,
         Host::Windows => matches!(
@@ -614,16 +613,18 @@ pub fn is_locked_for(host: Host, err: &std::io::Error) -> bool {
 /// process as the holder. Three dead ends, recorded so the next investigation
 /// does not walk them again:
 ///
-/// - sqlx's close *is* synchronous — `SqliteConnection::close` drops the
-///   connection state and awaits the worker thread's ack, so `sqlite3_close`
-///   has run by the time `Pool::close` returns (read from sqlx 0.8.6's source,
-///   not measured on Windows).
+/// - sqlx's close *was* synchronous — `SqliteConnection::close` dropped the
+///   connection state and awaited the worker thread's ack, so `sqlite3_close`
+///   had run by the time `Pool::close` returned (read from sqlx 0.8.6's source
+///   before the index moved to rusqlite, not measured on Windows). The index
+///   now closes through `IndexPool::close`, which waits for every borrowed
+///   connection and closes all of them before it returns.
 /// - the `/proc/self/fd` probe that found nothing open across 25 rounds ran on
 ///   Linux — the platform this function never even waits on (see
 ///   [`is_locked_for`]). It says nothing about the one with the bug.
-/// - it is not WAL, whose Windows locking is a known trap: the index asks for
-///   no `journal_mode`, and sqlx leaves the pragma unset, so a fresh index is
-///   in SQLite's default rollback mode.
+/// - it is not WAL, whose Windows locking is a known trap: the index sets
+///   `journal_mode = DELETE` explicitly on every connection, so it runs in
+///   SQLite's rollback mode.
 ///
 /// Evidence has to come from Windows itself: [`retry_while_locked`] logs every
 /// wait and names the holder, so the next attempt starts from data.
@@ -798,7 +799,7 @@ fn holders_of(path: &Path) -> Vec<String> {
 /// over a permissions error.
 ///
 /// A destination still held open by another handle is waited out rather than
-/// reported; see [`is_locked_for`] for why that is a Windows-only wait.
+/// reported; see `is_locked_for` for why that is a Windows-only wait.
 ///
 /// The fallback is all-or-nothing like the rename it stands in for: if the
 /// unlink fails, the copy is undone. Leaving it meant a failed move reported an
@@ -850,7 +851,7 @@ fn copy_then_unlink(from: &Path, to: &Path) -> Result<(), SystemError> {
 /// `ERROR_NOT_SAME_DEVICE`. Matching only the unix errno once left the
 /// fallback dead on Windows, where a vault on `D:` with its cache under `C:`
 /// hit exactly this path.
-pub fn is_cross_device_for(host: Host, err: &std::io::Error) -> bool {
+pub(crate) fn is_cross_device_for(host: Host, err: &std::io::Error) -> bool {
     let expected = match host {
         Host::Unix => 18,    // EXDEV
         Host::Windows => 17, // ERROR_NOT_SAME_DEVICE
@@ -910,19 +911,29 @@ pub(crate) async fn read_host_file_capped(
     file: &SystemPath,
     max: u64,
 ) -> Result<HostRead, SystemError> {
-    use tokio::io::AsyncReadExt;
+    let owned = file.clone();
+    crate::blocking_work::run_catching(move || read_host_file_capped_blocking(&owned, max))
+        .await
+        .unwrap_or_else(|message| {
+            Err(SystemError::io(
+                "read",
+                file.as_path(),
+                std::io::Error::other(message),
+            ))
+        })
+}
+
+fn read_host_file_capped_blocking(file: &SystemPath, max: u64) -> Result<HostRead, SystemError> {
+    use std::io::Read;
     let path = file.as_path();
     // Windows refuses to open a directory at all, so it is checked first.
     // The open below checks again, for a path that changed in between.
-    if tokio::fs::metadata(path).await.is_ok_and(|m| !m.is_file()) {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
         return Ok(HostRead::NotAFile);
     }
-    let handle = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| SystemError::io("read", path, e))?;
+    let handle = std::fs::File::open(path).map_err(|e| SystemError::io("read", path, e))?;
     let meta = handle
         .metadata()
-        .await
         .map_err(|e| SystemError::io("read", path, e))?;
     if !meta.is_file() {
         return Ok(HostRead::NotAFile);
@@ -934,7 +945,6 @@ pub(crate) async fn read_host_file_capped(
     handle
         .take(max + 1)
         .read_to_end(&mut data)
-        .await
         .map_err(|e| SystemError::io("read", path, e))?;
     if data.len() as u64 > max {
         return Ok(HostRead::TooLarge(data.len() as u64));
@@ -1012,7 +1022,7 @@ fn sync_dir(dir: &Path) {
 /// reach for this to make something absent, and it is.
 ///
 /// A file another handle still holds open is waited out rather than reported,
-/// for the reason on [`is_locked_for`]: `workspace remove`'s delete is
+/// for the reason on `is_locked_for`: `workspace remove`'s delete is
 /// best-effort, so a transient lock there does not fail the command — it
 /// silently leaves the index behind forever.
 pub fn remove_file(path: &Path) -> Result<(), SystemError> {
@@ -1116,35 +1126,6 @@ pub fn plain_path(path: &Path) -> PathBuf {
         // Only a drive path: `\\?\GLOBALROOT\…` and the like have no plain form.
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
         _ => path.to_path_buf(),
-    }
-}
-
-/// Marks a file executable.
-///
-/// A unix permission bit and nothing at all on Windows, where executability
-/// comes from the extension. Kept here rather than beside its one caller so
-/// the `cfg` split lives with the other host rules.
-pub fn make_executable(path: &Path) -> Result<(), SystemError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)
-            .map_err(|e| SystemError::io("read permissions of", path, e))?
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms)
-            .map_err(|e| SystemError::io("set permissions on", path, e))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
-/// The name an executable goes by on `host` — `nvim` against `nvim.exe`.
-pub fn exe_name_for(host: Host, stem: &str) -> String {
-    match host {
-        Host::Unix => stem.to_string(),
-        Host::Windows => format!("{stem}.exe"),
     }
 }
 

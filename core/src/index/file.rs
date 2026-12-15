@@ -7,10 +7,9 @@
 //! *this* artifact, so it lives next to the index rather than in whichever
 //! caller happens to be renaming a workspace.
 //!
-//! Which sibling that is depends on the journal mode, and nothing here sets
-//! one: the index asks sqlx for no `journal_mode` pragma and sqlx leaves it
-//! unset, so an index this version creates runs in SQLite's default rollback
-//! mode and its sibling is `-journal`. WAL's `-wal`/`-shm` pair is carried
+//! Which sibling that is depends on the journal mode. The Index pool sets
+//! `journal_mode = DELETE` on every connection, so an index this version
+//! creates runs in SQLite's rollback mode and its sibling is `-journal`. WAL's `-wal`/`-shm` pair is carried
 //! along regardless — an index that arrived in WAL mode is not a reason to
 //! strand two files.
 
@@ -58,9 +57,9 @@ impl IndexFile {
     }
 
     /// The pre-cache-directory location: an index sitting inside the vault it
-    /// indexes. Still the default when [`VaultConfig`](crate::VaultConfig)
-    /// names no index, and what the v2 → v3 config migration moves out.
-    pub fn legacy_in_workspace(workspace_path: &SystemPath) -> Self {
+    /// indexes. Only core's tests use it; no app opens a vault this way.
+    #[cfg(test)]
+    pub(crate) fn legacy_in_workspace(workspace_path: &SystemPath) -> Self {
         Self {
             path: workspace_path.join(super::DB_FILE),
         }

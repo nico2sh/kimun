@@ -19,7 +19,7 @@ use crate::{NoteVault, VaultAction, WikiDeclaration};
 /// The `type` of a page saved from an answer. The declaration has no
 /// default type, so the page gets this word, in the style of the group
 /// page's `Topic`.
-pub const ANSWER_PAGE_TYPE: &str = "Answer";
+pub(crate) const ANSWER_PAGE_TYPE: &str = "Answer";
 
 /// One citation marker of an answer: where it is, and the note it cites.
 /// `source` is `None` for a marker with no note behind it; the page drops
@@ -53,7 +53,7 @@ impl NoteVault {
     /// in the wiki folder, named from the question with the same name rule
     /// as a saved note. A taken name gets the next free one, as a saved note
     /// does, so it never overwrites a page. The page has `type`
-    /// ([`ANSWER_PAGE_TYPE`]), `title`, `description` (the first sentence of
+    /// (`ANSWER_PAGE_TYPE`), `title`, `description` (the first sentence of
     /// the answer, cut to the catalogue length) and `sources`, which with the
     /// stamp are every property the default declaration requires. A
     /// required name of the user's own is left for the user, and `wiki

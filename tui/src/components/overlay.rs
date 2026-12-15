@@ -72,6 +72,11 @@ pub trait Overlay: Send {
     fn takes_query_syntax(&self) -> bool {
         false
     }
+    /// The conflict this overlay asks about, when it is the save-conflict
+    /// dialog. Defaults to `None`.
+    fn save_conflict(&self) -> Option<crate::logic::session::SaveConflict> {
+        None
+    }
     /// Mutable twin of [`Self::as_sortable`], for applying a sort to the
     /// overlay parked under the sort dialog.
     fn as_sortable_mut(&mut self) -> Option<&mut dyn SortableList> {

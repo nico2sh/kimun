@@ -1118,12 +1118,7 @@ fn a_failed_finish_returns_to_the_workspace_step(cx: &mut TestAppContext) {
     assert!(!ws.exists());
     let settings = f.settings.read().unwrap();
     assert!(settings.current_workspace_name().is_none());
-    assert!(
-        settings
-            .workspace_config
-            .as_ref()
-            .is_none_or(|wc| wc.workspaces.is_empty())
-    );
+    assert!(settings.registry().is_empty());
 }
 
 /// A re-run's finish changes the theme and the update check, never the
@@ -1137,12 +1132,9 @@ fn a_rerun_finish_never_touches_the_workspaces(cx: &mut TestAppContext) {
         v.settings
             .read()
             .unwrap()
-            .workspace_config
-            .as_ref()
-            .unwrap()
-            .workspaces
-            .keys()
-            .cloned()
+            .registry()
+            .entries()
+            .map(|(name, _)| name.to_string())
             .collect()
     };
     let before = names(&v);

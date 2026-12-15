@@ -18,7 +18,7 @@ const NOTE: &str = "/notes/garden.md";
 
 async fn wiki_vault() -> (TempDir, NoteVault) {
     let dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -137,7 +137,7 @@ async fn a_required_property_of_the_users_own_is_left_for_the_user() {
     let mut declaration = WikiDeclaration::defaults();
     declaration.required_properties.push("owner".to_string());
     write_wiki_declaration(&ws, &declaration).await.unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     vault.wiki_init(WikiInitOptions::default()).await.unwrap();
 
@@ -189,7 +189,7 @@ async fn a_question_named_like_a_reserved_note_gets_another_name() {
 #[tokio::test]
 async fn without_a_wiki_there_is_no_answer_page() {
     let dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();

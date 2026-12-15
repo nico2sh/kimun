@@ -21,7 +21,7 @@ async fn vault() -> (TempDir, NoteVault) {
     let declaration =
         WikiDeclaration::with_folders(&VaultPath::new("/wiki/sources"), &VaultPath::new("/wiki"));
     write_wiki_declaration(&ws, &declaration).await.unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }
@@ -440,7 +440,7 @@ async fn set_generated_gives_a_bare_note_a_yaml_block() {
 #[tokio::test]
 async fn cite_source_without_a_declaration_is_refused() {
     let dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();

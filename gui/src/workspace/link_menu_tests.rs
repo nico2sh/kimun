@@ -67,7 +67,7 @@ fn link_menu_items_for_an_invalid_link() {
 #[test]
 fn the_context_classifies_from_the_note_that_holds_the_link() {
     use kimun_core::nfs::VaultPath;
-    use kimun_core::note::scan::LinkSpanKind;
+    use kimun_core::toolkit::scan::LinkSpanKind;
     use kimun_notes::logic::editor::claim::FollowTarget;
     let from = VaultPath::new("journal/today.md");
     let class = |target: &str, kind| {
@@ -251,7 +251,7 @@ mod in_workspace {
         px,
     };
     use kimun_core::nfs::VaultPath;
-    use kimun_core::note::scan::LinkSpanKind;
+    use kimun_core::toolkit::scan::LinkSpanKind;
     use kimun_notes::logic::editor::claim::FollowTarget;
     use kimun_notes::logic::layout_tree::GroupId;
     use tokio::runtime::Runtime;

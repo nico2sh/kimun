@@ -8,7 +8,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use kimun_core::note::scan::Footnotes;
+use kimun_core::toolkit::scan::Footnotes;
 
 use crate::logic::editor::footnote::footnotes_from_parse;
 use crate::logic::editor::markdown::{ParsedBuffer, opener_shape};
@@ -32,7 +32,7 @@ pub const LARGE_BUFFER_THRESHOLD: usize = 1000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrontmatterRows {
     /// Buffer rows from the opening fence through the closing fence, as
-    /// `kimun_core::note::scan::frontmatter_lines` reports them.
+    /// `kimun_core::toolkit::scan::frontmatter_lines` reports them.
     pub lines: Range<usize>,
     /// The property keys, as written, for the folded summary row.
     pub keys: Vec<String>,
@@ -62,7 +62,7 @@ impl FrontmatterRows {
                 break;
             }
         }
-        let block = kimun_core::note::scan::frontmatter_lines(&head)?;
+        let block = kimun_core::toolkit::scan::frontmatter_lines(&head)?;
         let keys = kimun_core::note::NoteDetails::properties_of(&head)
             .into_iter()
             .map(|(key, _)| key)

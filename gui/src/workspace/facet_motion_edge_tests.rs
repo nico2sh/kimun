@@ -11,7 +11,7 @@ use std::rc::Rc;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, MouseButton, TestAppContext, VisualTestContext, px};
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 
 use super::facet::{
     CLEAR_ID, FACET_BAR_ID, FacetView, ListKind, MORE_LIST_ID, UNDO_ID, menu_id, more_item_id,

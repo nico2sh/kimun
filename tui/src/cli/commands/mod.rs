@@ -1,5 +1,6 @@
 // tui/src/cli/commands/mod.rs
 pub mod doctor;
+mod folder_install;
 pub mod journal;
 pub mod labels;
 pub mod llm;

@@ -1,12 +1,16 @@
 [package]
 name = "kimun_core"
-version = "0.12.0"
+version = "0.13.0"
 authors = ["Nico Hormazábal <mail@nico2sh.com>"]
 edition = "2021"
 description = "Core library for the Kimün notes application"
 license = "MIT"
 repository = "https://github.com/nico2sh/kimun"
 readme = "README.md"
+
+[package.metadata.docs.rs]
+features = ["toolkit"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 ##############
@@ -20,8 +24,9 @@ toml = { workspace = true }
 log = { workspace = true }
 ## Error Handling
 thiserror = "2.0"
-## DB Stuff
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
+## DB Stuff: the Index pool. 0.32 builds on libsqlite3-sys 0.30.1; keep it there until an
+## upgrade of its own (design/adr/0092).
+rusqlite = { version = "0.32", features = ["bundled"] }
 ## Vault identity (names the embeddings cache, persisted in .kimun/)
 uuid = { version = "1", features = ["v4"] }
 ## Browse files
@@ -37,8 +42,12 @@ pulldown-cmark = { workspace = true }
 chrono = { workspace = true }
 futures-channel = "0.3"
 futures-util = "0.3"
-## Async stuff
-tokio = { workspace = true }
+## Blocking work (file I/O, SQLite) runs on this crate's thread pool, under any executor
+blocking = "1"
+## Executor-neutral async locks and the vault id cell (design/adr/0092)
+async-lock = "3"
+## Drives the browse walk on a `blocking` thread (design/adr/0092)
+futures-executor = "0.3"
 toml_edit = "0.25.20"
 ## Stemmed search column: language detection and Snowball stemmers
 whatlang = "0.18"
@@ -64,11 +73,20 @@ windows-sys = { version = "0.61", features = [
 # model. Only the eval runner loads a model today, the app does not. Off in
 # release builds. See design/adr/0072.
 embeddings = ["dep:model2vec-rs"]
+# The toolkit: what Kimün's own apps need to draw and edit note text (the
+# editor scan helpers, query token spans, the facet view, image embeds). Not
+# part of the stable API; it can change in any release. The TUI and the GUI
+# each turn it on. See design/adr/0093.
+toolkit = []
 
 [dev-dependencies]
 tempfile = "3.27"
+## Tests only: core itself runs on any executor (design/adr/0092)
+tokio = { workspace = true }
 criterion = { version = "0.5", features = ["html_reports"] }
 
 [[bench]]
 name = "indexing"
 harness = false
+# Benches `toolkit::scan::label_matches` (design/adr/0093).
+required-features = ["toolkit"]

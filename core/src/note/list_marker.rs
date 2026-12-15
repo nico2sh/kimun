@@ -45,6 +45,7 @@ pub fn item_list_marker(text: &str, item: Range<usize>) -> Option<ListMarker> {
 
 /// The marker at the start of `line`, after its indent. `line` holds no
 /// `\n`. `None` if the line does not start with a marker.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn line_list_marker(line: &str) -> Option<ListMarker> {
     let at = line
         .bytes()

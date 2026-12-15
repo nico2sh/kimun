@@ -63,6 +63,7 @@ impl Workspace {
 
     /// The Save chord: write the open note now (in the background, as the
     /// tick does). Already saved: nothing to do, the Footer says "Saved".
+    /// With a save conflict open, the conflict modal asks again.
     pub(crate) fn save_note(&mut self, cx: &mut Context<Self>) {
         self.save_note_in(self.layout.active_group(), cx);
     }
@@ -77,6 +78,10 @@ impl Workspace {
                 "Read-only: {note} can't be saved until the names that differ only by case are fixed."
             );
             self.flash_error(text, cx);
+            return;
+        }
+        if let Some(kind) = self.host_in(group).and_then(|h| h.session.conflict()) {
+            self.show_conflict_in(group, kind, cx);
             return;
         }
         if !self.editor_dirty_in(group, cx) || self.note_held() {
@@ -108,7 +113,9 @@ impl Workspace {
     }
 
     /// A background save reported: mark the buffer of the group that saved
-    /// it saved (if it still holds what was written), flash a failure.
+    /// it saved (if it still holds what was written), flash a failure. A
+    /// save that met an outside change opens the conflict modal instead
+    /// (its error text is not flashed: the modal is the one message).
     pub(crate) fn autosave_completed(&mut self, done: SaveCompleted, cx: &mut Context<Self>) {
         let group = self.group_saving(&done.path);
         let active = group == self.layout.active_group();
@@ -144,7 +151,12 @@ impl Workspace {
         if active && completion.wrote && completion.is_open_note && completion.error.is_none() {
             self.outline_saved(cx);
         }
-        if let Some(error) = completion.error {
+        if let Some(kind) = completion.conflict {
+            // A stale report (the group has moved on) asks nothing.
+            if completion.is_open_note {
+                self.show_conflict_in(group, kind, cx);
+            }
+        } else if let Some(error) = completion.error {
             self.flash_error(format!("Couldn't save {path}: {error}"), cx);
         } else if again {
             self.save_note_in(group, cx);

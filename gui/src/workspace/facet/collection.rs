@@ -48,7 +48,7 @@ use gpui_kit::{
     Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::{Facet, MAX_RANGES};
+use kimun_core::toolkit::{Facet, MAX_RANGES};
 use kimun_notes::logic::query::COLLECTION_NOTE_CAP;
 use kimun_notes::settings::themes::Theme;
 

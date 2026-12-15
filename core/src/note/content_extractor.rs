@@ -8,9 +8,13 @@ use crate::{
     note::{ContentChunk, NoteContentData},
 };
 
+#[cfg(any(test, feature = "toolkit"))]
 use super::container_prefix::container_prefix;
+#[cfg(any(test, feature = "toolkit"))]
 use super::properties::FrontmatterFormat;
-use super::walk::{overlaps_any, retarget_links, walk, TextLine, WalkLinkKind};
+#[cfg(any(test, feature = "toolkit"))]
+use super::walk::{overlaps_any, TextLine};
+use super::walk::{retarget_links, walk, WalkLinkKind};
 use super::NoteLink;
 
 const _MAX_TITLE_LENGTH: usize = 40;
@@ -43,6 +47,7 @@ pub(crate) static HASHTAG_RX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"#(?P<ht_text>{})", *TAG_NAME)).unwrap());
 
 /// A tag name anchored at the start of the haystack.
+#[cfg(any(test, feature = "toolkit"))]
 static TAG_NAME_RX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"^{}", *TAG_NAME)).unwrap());
 
@@ -61,6 +66,7 @@ pub fn is_tag_name_char(c: char) -> bool {
 /// zero-width non-joiner or joiner (U+200C, U+200D). A tag name holds one
 /// only between two name chars, never at its start or end, and never two
 /// in a row.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn is_tag_name_separator(c: char) -> bool {
     TAG_NAME_SEPARATORS.contains(&c)
 }
@@ -69,6 +75,7 @@ pub fn is_tag_name_separator(c: char) -> bool {
 /// `text` (the byte after the `#`). Returns `start` when no name starts
 /// there, when `start` is past the end of `text`, or when `start` is not on
 /// a char boundary.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn tag_name_end(text: &str, start: usize) -> usize {
     match text.get(start..) {
         Some(rest) => start + TAG_NAME_RX.find(rest).map_or(0, |m| m.end()),
@@ -154,6 +161,7 @@ pub fn is_remote_url(s: &str) -> bool {
 }
 
 /// Discriminates the type of an inline link found by [`link_char_spans`].
+#[cfg(any(test, feature = "toolkit"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkSpanKind {
     /// A `[[page]]` or `[[page|display]]` wikilink.
@@ -171,6 +179,7 @@ pub enum LinkSpanKind {
 /// `target` holds the link destination — the wiki page name for
 /// [`LinkSpanKind::WikiLink`] (before any `|` separator), or the URL/path
 /// for [`LinkSpanKind::Markdown`].
+#[cfg(any(test, feature = "toolkit"))]
 #[derive(Debug, Clone)]
 pub struct LinkSpan {
     /// Char-index offset of the token's first character (inclusive),
@@ -191,6 +200,7 @@ pub struct LinkSpan {
 ///
 /// Cheaper than `link_char_spans` when markdown links are not needed (e.g. the
 /// per-frame editor render path).
+#[cfg(any(test, feature = "toolkit"))]
 pub fn wikilink_char_spans(text: &str) -> Vec<LinkSpan> {
     let mut cursor = ByteToCharCursor::new(text);
     WIKILINK_RX
@@ -216,6 +226,7 @@ pub fn wikilink_char_spans(text: &str) -> Vec<LinkSpan> {
 ///
 /// Suitable for syntax highlighting, editor decoration, and lightweight
 /// link extraction without full vault-path resolution.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn link_char_spans(text: &str) -> Vec<LinkSpan> {
     // Collect each iterator's matches as (byte_start, byte_end, kind, target),
     // sort by byte_start, then walk a single byte→char cursor over the sorted
@@ -338,12 +349,14 @@ pub fn link_target_filename(target: &str) -> &str {
 /// release builds (debug builds panic via `debug_assert!`). Total work
 /// over a full scan of `text` is O(text.len()), regardless of the number
 /// of `advance_to` calls.
+#[cfg(any(test, feature = "toolkit"))]
 struct ByteToCharCursor<'a> {
     text: &'a str,
     byte_pos: usize,
     char_pos: usize,
 }
 
+#[cfg(any(test, feature = "toolkit"))]
 impl<'a> ByteToCharCursor<'a> {
     fn new(text: &'a str) -> Self {
         Self {
@@ -395,12 +408,14 @@ pub(in crate::note) fn wikilink_parts(inner: &str) -> (&str, &str) {
 /// follows links by it.
 ///
 /// ```
-/// use kimun_core::note::scan::split_link_fragment;
+/// # #[cfg(feature = "toolkit")] {
+/// use kimun_core::toolkit::scan::split_link_fragment;
 /// assert_eq!(split_link_fragment("Plan#Goals"), ("Plan", "#Goals"));
 /// assert_eq!(split_link_fragment("a^blk"), ("a", "^blk"));
 /// assert_eq!(split_link_fragment(" spaced "), ("spaced", ""));
 /// assert_eq!(split_link_fragment("#tag"), ("", "#tag"));
 /// assert_eq!(split_link_fragment("target\n"), ("target\n", ""));
+/// # }
 /// ```
 pub fn split_link_fragment(target: &str) -> (&str, &str) {
     let at = target.find(['#', '^']).unwrap_or(target.len());
@@ -458,6 +473,7 @@ pub fn get_content_chunks<S: AsRef<str>>(md_text: S) -> Vec<ContentChunk> {
 /// Note: an open, unterminated wikilink (mid-typing `[[foo`) is no
 /// wikilink yet, so it does not suppress the popup, which is what the
 /// editor needs.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn is_inside_exclusion_zone(text: &str, byte_offset: usize) -> bool {
     ExclusionZones::from_text(text).contains(byte_offset)
 }
@@ -468,6 +484,7 @@ pub fn is_inside_exclusion_zone(text: &str, byte_offset: usize) -> bool {
 /// target to edit it. Footnote markers do not suppress either. The
 /// frontmatter, code, HTML, links and link reference definitions still
 /// suppress.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn is_inside_code_link_or_frontmatter(text: &str, byte_offset: usize) -> bool {
     ExclusionZones::from_text(text).contains_code_link_or_frontmatter(byte_offset)
 }
@@ -488,6 +505,7 @@ pub fn is_inside_code_link_or_frontmatter(text: &str, byte_offset: usize) -> boo
 /// Returns the byte range from the matching heading line's start through to
 /// the start of the next heading line (any level), or the end of `text` if
 /// it's the last section. `None` when no heading line matches.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn heading_section_range(text: &str, heading: &str) -> Option<Range<usize>> {
     let needle = crate::note::diacritics::remove_diacritics(heading);
     let mut offset = 0usize;
@@ -530,6 +548,7 @@ pub fn heading_section_range(text: &str, heading: &str) -> Option<Range<usize>> 
 /// (`- # Setup`, `> # Note`), whose own line is not a top-level heading. A
 /// `#`-run not followed by whitespace is a hashtag, not a heading, and renders
 /// to `None`.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn heading_display_text(line: &str) -> Option<String> {
     let line = strip_block_markers(line);
     if !line.starts_with('#') {
@@ -547,6 +566,7 @@ pub fn heading_display_text(line: &str) -> Option<String> {
 /// `line` past its indentation and any list (`-`, `*`, `+`, `1.`, `1)`) or
 /// quote (`>`) markers in front of its content, as the container prefix
 /// rule reads them (adr/0086). Blanks left before the content are dropped.
+#[cfg(any(test, feature = "toolkit"))]
 fn strip_block_markers(line: &str) -> &str {
     line[container_prefix(line).content_start()..].trim_start()
 }
@@ -559,6 +579,7 @@ fn strip_block_markers(line: &str) -> &str {
 /// A `#`-run *not* followed by whitespace (`#projects`) is a hashtag, not a
 /// heading, and returns `None` — hashtags are a first-class construct here
 /// ([`label_matches_inner`]), never conflated with headings.
+#[cfg(any(test, feature = "toolkit"))]
 fn atx_heading_text(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
     let after_hashes = trimmed.trim_start_matches('#');
@@ -593,6 +614,7 @@ fn atx_heading_text(line: &str) -> Option<&str> {
 /// The TUI autocomplete caches one instance per buffer revision so that
 /// cursor moves never repay the full-buffer parse.
 #[derive(Debug, Clone, Default)]
+#[cfg(any(test, feature = "toolkit"))]
 pub struct ExclusionZones {
     /// Byte length of the source `text` the zones were built from. Used
     /// only as a sanity check in `contains*` so a stale cache that has
@@ -609,6 +631,7 @@ pub struct ExclusionZones {
     footnote_markers: Vec<(usize, usize)>,
 }
 
+#[cfg(any(test, feature = "toolkit"))]
 impl ExclusionZones {
     /// Computes every zone for `text` in one parse of its body, with the
     /// tag placement fold (adr/0082). The index walk uses the same fold, so
@@ -875,6 +898,7 @@ pub(in crate::note) fn frontmatter_bounds(text: &str) -> Option<FrontmatterBound
 
 /// Where a note's frontmatter block sits, in lines. See [`frontmatter_lines`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(test, feature = "toolkit"))]
 pub struct FrontmatterLines {
     /// Zero-based line numbers, from the opening fence through the closing
     /// fence. The range is half-open, so `lines.end` is the first line after
@@ -889,6 +913,7 @@ pub struct FrontmatterLines {
 /// text has no block or the block is never closed. The fence rule is the one
 /// the indexer uses (`frontmatter_bounds`), so an editor that draws the block
 /// agrees with the index about what the block is.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn frontmatter_lines(text: &str) -> Option<FrontmatterLines> {
     let bounds = frontmatter_bounds(text)?;
     let format = if bounds.delimiter == FrontmatterFormat::Toml.delimiter() {
@@ -2300,7 +2325,9 @@ ls -la ./test
         assert_eq!(names(&format!("#a{ZWNJ}{ZWNJ}b")), ["a"]);
         assert_eq!(names(&format!("#a-{ZWJ}b #c{ZWJ}-d")), ["a", "c"]);
         // The core helpers agree.
-        use crate::note::scan::{is_tag_name_char, is_tag_name_separator, tag_name_end};
+        use crate::note::content_extractor::{
+            is_tag_name_char, is_tag_name_separator, tag_name_end,
+        };
         assert!(!is_tag_name_char(ZWNJ) && is_tag_name_separator(ZWNJ));
         assert!(is_tag_name_separator(ZWJ) && is_tag_name_separator('-'));
         assert!(!is_tag_name_separator('*'));
@@ -2313,12 +2340,14 @@ ls -la ./test
     fn an_escaped_hash_is_not_a_tag() {
         assert!(names("a\\#x b").is_empty());
         assert_eq!(names("a\\\\#x b"), ["x"]);
-        assert!(!crate::note::scan::is_tag_at_word_boundary("\\#x", 1, 3));
+        assert!(!crate::note::content_extractor::is_tag_at_word_boundary(
+            "\\#x", 1, 3
+        ));
     }
 
     #[test]
     fn tag_name_end_follows_the_rule() {
-        use crate::note::scan::tag_name_end;
+        use crate::note::content_extractor::tag_name_end;
         assert_eq!(tag_name_end("#a-b c", 1), 4);
         assert_eq!(tag_name_end("#a-", 1), 2);
         assert_eq!(tag_name_end("#-a", 1), 1);

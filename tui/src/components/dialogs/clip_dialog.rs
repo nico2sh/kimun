@@ -781,7 +781,7 @@ mod tests {
         std::fs::write(dir.join(".kimun").join("wiki.toml"), "not = [valid").unwrap();
         let ws = crate::test_support::sys(&dir);
         Arc::new(
-            NoteVault::new(kimun_core::VaultConfig::new(ws))
+            NoteVault::new(crate::test_support::vault_config(ws))
                 .await
                 .unwrap(),
         )

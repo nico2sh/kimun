@@ -54,6 +54,41 @@ fn paths<T>(rows: &[(NoteEntryData, T)]) -> Vec<String> {
     v
 }
 
+/// Runs `sql` on the index's writer, in one transaction. For the schema
+/// tests, which change the stored schema behind the interface.
+async fn exec(db: &NoteIndex, sql: &'static str) {
+    db.pool()
+        .write(move |tx| tx.execute_batch(sql).map_err(DBError::sqlite))
+        .await
+        .unwrap();
+}
+
+/// The rows `sql` selects with `params` bound in order, each mapped by
+/// `map`. For the schema tests, which read what the interface does not show.
+async fn select<T: Send + 'static>(
+    db: &NoteIndex,
+    sql: impl Into<String>,
+    params: Vec<String>,
+    map: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Vec<T> {
+    let sql = sql.into();
+    db.pool()
+        .read(move |conn| query_rows_uncached(conn, &sql, rusqlite::params_from_iter(params), map))
+        .await
+        .unwrap()
+}
+
+/// The first column of the one row `sql` selects with `params` bound.
+async fn select_one<T: rusqlite::types::FromSql + Send + 'static>(
+    db: &NoteIndex,
+    sql: impl Into<String>,
+    params: Vec<String>,
+) -> T {
+    let mut rows = select(db, sql, params, |row| row.get(0)).await;
+    assert_eq!(rows.len(), 1, "expected one row");
+    rows.remove(0)
+}
+
 /// `VaultPath`s as sorted strings — same reason as [`paths`].
 fn sorted_paths(paths: Vec<VaultPath>) -> Vec<String> {
     let mut v: Vec<String> = paths.into_iter().map(|p| p.to_string()).collect();
@@ -539,36 +574,36 @@ fn test_exclusion_only_path_query() {
 async fn labels_table_exists_after_create_tables() {
     let (_tmp, db) = open_temp().await;
 
-    let row: (i64,) = sqlx::query_as(
+    let row: i64 = select_one(
+        &db,
         "SELECT count(*) FROM sqlite_master \
              WHERE type='table' AND name='labels'",
+        vec![],
     )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(row.0, 1, "labels table should exist");
+    .await;
+    assert_eq!(row, 1, "labels table should exist");
 
     // labels_by_name was removed in 0.7; the PK autoindex covers it.
-    let idx_name: (i64,) = sqlx::query_as(
+    let idx_name: i64 = select_one(
+        &db,
         "SELECT count(*) FROM sqlite_master \
              WHERE type='index' AND name='labels_by_name'",
+        vec![],
     )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    .await;
     assert_eq!(
-        idx_name.0, 0,
+        idx_name, 0,
         "labels_by_name index must not exist (dropped in 0.7)"
     );
 
-    let idx_path: (i64,) = sqlx::query_as(
+    let idx_path: i64 = select_one(
+        &db,
         "SELECT count(*) FROM sqlite_master \
              WHERE type='index' AND name='labels_by_path'",
+        vec![],
     )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(idx_path.0, 1, "labels_by_path index should exist");
+    .await;
+    assert_eq!(idx_path, 1, "labels_by_path index should exist");
 
     db.close().await;
 }
@@ -1192,11 +1227,11 @@ async fn label_search_uses_index() {
 
     let (sql, _) = super::build_search_sql_query("#important");
     let plan_sql = format!("EXPLAIN QUERY PLAN {}", sql);
-    let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(&plan_sql)
-        .bind("important")
-        .fetch_all(db.pool())
-        .await
-        .unwrap();
+    let rows: Vec<(i64, i64, i64, String)> =
+        select(&db, plan_sql, vec!["important".into()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .await;
     let plan_text = rows
         .iter()
         .map(|(_, _, _, detail)| detail.as_str())
@@ -1670,14 +1705,13 @@ mod note_columns_consistency {
 #[tokio::test(flavor = "multi_thread")]
 async fn reopen_self_heals_outdated_schema() {
     use crate::{NoteVault, VaultConfig};
-    use sqlx::Row;
 
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::write(dir.path().join("note.md"), "# Note\n## Sub\nbody text").unwrap();
 
     // Bring the index up at the current version with one indexed note.
     {
-        let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+        let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
             .await
             .unwrap();
         vault.validate_and_init().await.unwrap();
@@ -1687,25 +1721,25 @@ async fn reopen_self_heals_outdated_schema() {
         // Force the schema backwards: stamp version `0.4` and rewrite
         // stored breadcrumbs in the legacy `>`-joined form to simulate a
         // vault upgraded across the separator change.
-        let pool = vault.index.pool();
-        sqlx::query("UPDATE appData SET value = '0.4' WHERE name = 'version'")
-            .execute(pool)
-            .await
-            .unwrap();
-        sqlx::query("UPDATE notesContent SET breadcrumb = REPLACE(breadcrumb, x'1f', '>')")
-            .execute(pool)
-            .await
-            .unwrap();
+        exec(
+            &vault.index,
+            "UPDATE appData SET value = '0.4' WHERE name = 'version'",
+        )
+        .await;
+        exec(
+            &vault.index,
+            "UPDATE notesContent SET breadcrumb = REPLACE(breadcrumb, x'1f', '>')",
+        )
+        .await;
 
         // Sanity: the stale row really does contain `>`.
-        let stale: Vec<String> =
-            sqlx::query("SELECT breadcrumb FROM notesContent WHERE breadcrumb != ''")
-                .fetch_all(pool)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|r| r.try_get("breadcrumb").unwrap())
-                .collect();
+        let stale: Vec<String> = select(
+            &vault.index,
+            "SELECT breadcrumb FROM notesContent WHERE breadcrumb != ''",
+            vec![],
+            |row| row.get("breadcrumb"),
+        )
+        .await;
         assert!(
             stale.iter().any(|b| b.contains('>')),
             "expected legacy `>` separator in: {:?}",
@@ -1716,7 +1750,7 @@ async fn reopen_self_heals_outdated_schema() {
 
     // Reopen: the outdated schema is healed silently; the probe reports
     // not-ready until a sync pass fills the empty index.
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     assert!(!vault.index_ready(), "healed index must not report ready");
@@ -1730,15 +1764,13 @@ async fn reopen_self_heals_outdated_schema() {
 
     // Post-heal: no row carries the legacy separator; non-empty
     // breadcrumbs use `\x1f`.
-    let pool = vault.index.pool();
-    let after: Vec<String> =
-        sqlx::query("SELECT breadcrumb FROM notesContent WHERE breadcrumb != ''")
-            .fetch_all(pool)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|r| r.try_get("breadcrumb").unwrap())
-            .collect();
+    let after: Vec<String> = select(
+        &vault.index,
+        "SELECT breadcrumb FROM notesContent WHERE breadcrumb != ''",
+        vec![],
+        |row| row.get("breadcrumb"),
+    )
+    .await;
     assert!(
         !after.is_empty(),
         "expected reindexed breadcrumb rows after heal"
@@ -1770,7 +1802,7 @@ async fn reopen_self_heals_outdated_schema() {
     // A second reopen with a current schema must report ready.
     vault.index.close().await;
     drop(vault);
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     assert!(vault.index_ready(), "current schema must report ready");
@@ -1796,10 +1828,11 @@ async fn open_preserves_current_schema() {
         .await
         .unwrap();
     assert!(!first.ready());
-    sqlx::query("INSERT INTO appData (name, value) VALUES ('marker', 'kept')")
-        .execute(first.pool())
-        .await
-        .unwrap();
+    exec(
+        &first,
+        "INSERT INTO appData (name, value) VALUES ('marker', 'kept')",
+    )
+    .await;
     first.close().await;
 
     // Second open sees a current schema: no heal, data intact.
@@ -1807,13 +1840,94 @@ async fn open_preserves_current_schema() {
         .await
         .unwrap();
     assert!(second.ready());
-    let marker: Option<String> =
-        sqlx::query_scalar("SELECT value FROM appData WHERE name = 'marker'")
-            .fetch_optional(second.pool())
-            .await
-            .unwrap();
-    assert_eq!(marker.as_deref(), Some("kept"));
+    let marker: Vec<String> = select(
+        &second,
+        "SELECT value FROM appData WHERE name = 'marker'",
+        vec![],
+        |row| row.get(0),
+    )
+    .await;
+    assert_eq!(marker, ["kept"]);
     second.close().await;
+}
+
+/// Concurrent writes from one process all land: a sync and saves of other
+/// notes that run at the same time give no error and lose no rows. This does
+/// not prove the writer lock of the Index pool (design/adr/0092, rule 5):
+/// SQLite's busy timeout would also put these writes in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sync_and_a_save_at_once_both_land() {
+    let (_tmp, db) = open_temp().await;
+    let synced: Vec<(NoteEntryData, String)> = (0..200)
+        .map(|i| note(&format!("sync/n{i}.md"), &format!("# Synced {i}\nbody {i}")))
+        .collect();
+    let saved: Vec<NoteDetails> = (0..20)
+        .map(|i| {
+            NoteDetails::new(
+                &VaultPath::note_path_from(format!("saved/s{i}.md")),
+                format!("# Saved {i}\nbody {i}"),
+            )
+        })
+        .collect();
+
+    let saves = futures_util::future::join_all(saved.iter().map(|details| {
+        let entry = NoteEntryData {
+            path: details.path.clone(),
+            size: details.raw_text.len() as u64,
+            modified_secs: 0,
+        };
+        let db = db.clone();
+        async move { db.save_note(&entry, details).await }
+    }));
+    let (sync, saves) = tokio::join!(db.apply(added(synced)), saves);
+
+    sync.unwrap();
+    for save in saves {
+        save.unwrap();
+    }
+    assert_eq!(db.get_all_notes().await.unwrap().len(), 220);
+    db.close().await;
+}
+
+/// A reopened index does not heal (rebuild), keeps its notes, and stays in
+/// rollback journal mode: the file is not switched to WAL. The stored version
+/// row matches the `VERSION` constant. A file written by the sqlx build is
+/// checked by hand, not by this test, which writes its file with the pool.
+#[tokio::test]
+async fn a_reopened_index_keeps_rollback_journal_and_does_not_heal() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("kimun.sqlite");
+    let index_file = file::IndexFile::at(crate::system::sys(&db_path));
+
+    let first = NoteIndex::open(&index_file).await.unwrap();
+    first
+        .apply(added(vec![
+            note("a.md", "# A\nalpha"),
+            note("dir/b.md", "# B\nbeta"),
+        ]))
+        .await
+        .unwrap();
+    let before = paths(&first.get_all_notes().await.unwrap());
+    first.close().await;
+
+    let second = NoteIndex::open(&index_file).await.unwrap();
+    assert!(second.ready(), "a current index must not heal on open");
+    assert_eq!(paths(&second.get_all_notes().await.unwrap()), before);
+    second.close().await;
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM appData WHERE name = 'version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, VERSION);
 }
 
 /// A recursive browse from the root is a whole-vault sync and must mark
@@ -1830,7 +1944,7 @@ async fn browse_fixture() -> (tempfile::TempDir, crate::NoteVault) {
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     std::fs::write(dir.path().join("sub").join("b.md"), "# B\nbody").unwrap();
     std::fs::write(dir.path().join("img.png"), [0u8, 1, 2]).unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     (dir, vault)
@@ -1950,28 +2064,35 @@ type PropRow = (String, i64, String, String, Option<f64>);
 
 /// Every `properties` row of `path`, ordered by key then list position.
 async fn prop_rows(db: &NoteIndex, path: &str) -> Vec<PropRow> {
-    sqlx::query_as(
+    select(
+        db,
         "SELECT key, list_index, value_type, value_text, value_num FROM properties \
          WHERE path = ? AND key NOT IN ('kind', 'date') ORDER BY key, list_index",
+        vec![path.to_string()],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
     )
-    .bind(path)
-    .fetch_all(db.pool())
     .await
-    .unwrap()
 }
 
 /// Every `property_keys` key of `path`, sorted. The implicit `date` and `kind`
 /// are left out: these tests are about what frontmatter indexes.
 async fn key_rows(db: &NoteIndex, path: &str) -> Vec<String> {
-    let rows: Vec<(String,)> = sqlx::query_as(
+    select(
+        db,
         "SELECT key FROM property_keys WHERE path = ? AND key NOT IN ('kind', 'date') \
              ORDER BY key",
+        vec![path.to_string()],
+        |row| row.get(0),
     )
-    .bind(path)
-    .fetch_all(db.pool())
     .await
-    .unwrap();
-    rows.into_iter().map(|(k,)| k).collect()
 }
 
 #[tokio::test]
@@ -1984,14 +2105,13 @@ async fn properties_table_and_indexes_exist() {
         ("table", "property_keys"),
         ("index", "property_keys_by_key"),
     ] {
-        let row: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM sqlite_master WHERE type = ? AND name = ?")
-                .bind(kind)
-                .bind(name)
-                .fetch_one(db.pool())
-                .await
-                .unwrap();
-        assert_eq!(row.0, 1, "{kind} {name} should exist");
+        let count: i64 = select_one(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = ? AND name = ?",
+            vec![kind.to_string(), name.to_string()],
+        )
+        .await;
+        assert_eq!(count, 1, "{kind} {name} should exist");
     }
 }
 
@@ -2170,14 +2290,12 @@ async fn stale_schema_version_rebuilds_with_properties_table() {
     let file = file::IndexFile::at(crate::system::sys(tmp.path().join("kimun.sqlite")));
     let db = NoteIndex::open(&file).await.unwrap();
     // A 0.12 index: properties but no property_keys.
-    sqlx::query("UPDATE appData SET value = '0.12' WHERE name = 'version'")
-        .execute(db.pool())
-        .await
-        .unwrap();
-    sqlx::query("DROP TABLE property_keys")
-        .execute(db.pool())
-        .await
-        .unwrap();
+    exec(
+        &db,
+        "UPDATE appData SET value = '0.12' WHERE name = 'version'",
+    )
+    .await;
+    exec(&db, "DROP TABLE property_keys").await;
     db.close().await;
 
     let db = NoteIndex::open(&file).await.unwrap();
@@ -2202,15 +2320,17 @@ async fn open_refuses_an_index_from_a_newer_version() {
     let tmp = tempfile::TempDir::new().unwrap();
     let file = file::IndexFile::at(crate::system::sys(tmp.path().join("kimun.sqlite")));
     let db = NoteIndex::open(&file).await.unwrap();
-    sqlx::query("INSERT INTO appData (name, value) VALUES ('marker', 'kept')")
-        .execute(db.pool())
-        .await
-        .unwrap();
+    exec(
+        &db,
+        "INSERT INTO appData (name, value) VALUES ('marker', 'kept')",
+    )
+    .await;
     // 0.100 is newer than 0.19 numerically, but older as text.
-    sqlx::query("UPDATE appData SET value = '0.100' WHERE name = 'version'")
-        .execute(db.pool())
-        .await
-        .unwrap();
+    exec(
+        &db,
+        "UPDATE appData SET value = '0.100' WHERE name = 'version'",
+    )
+    .await;
     db.close().await;
 
     let err = NoteIndex::open(&file).await.expect_err("open must fail");
@@ -2220,16 +2340,15 @@ async fn open_refuses_an_index_from_a_newer_version() {
     );
 
     // Nothing was dropped: the marker row is still there.
-    let pool = sqlx::SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new().filename(file.path().as_path()),
-    )
-    .await
-    .unwrap();
-    let marker: Option<String> =
-        sqlx::query_scalar("SELECT value FROM appData WHERE name = 'marker'")
-            .fetch_optional(&pool)
-            .await
-            .unwrap();
+    let conn = rusqlite::Connection::open(file.path().as_path()).unwrap();
+    let marker: Option<String> = conn
+        .query_row(
+            "SELECT value FROM appData WHERE name = 'marker'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap();
     assert_eq!(marker.as_deref(), Some("kept"));
 }
 
@@ -2240,10 +2359,11 @@ async fn open_heals_an_unparsable_version() {
     let tmp = tempfile::TempDir::new().unwrap();
     let file = file::IndexFile::at(crate::system::sys(tmp.path().join("kimun.sqlite")));
     let db = NoteIndex::open(&file).await.unwrap();
-    sqlx::query("UPDATE appData SET value = 'banana' WHERE name = 'version'")
-        .execute(db.pool())
-        .await
-        .unwrap();
+    exec(
+        &db,
+        "UPDATE appData SET value = 'banana' WHERE name = 'version'",
+    )
+    .await;
     db.close().await;
 
     let db = NoteIndex::open(&file).await.unwrap();
@@ -2960,13 +3080,16 @@ async fn link_predicate_agrees_with_note_target() {
     for (spec, note_path, expected) in MATCH_CASES {
         let target = case_target(spec);
         let note_path = VaultPath::new(note_path);
-        let hits: i64 = sqlx::query_scalar(&sql)
-            .bind(target.path().to_string())
-            .bind(link_form(&target))
-            .bind(note_path.canonical().to_string())
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
+        let hits: i64 = select_one(
+            &db,
+            sql.as_str(),
+            vec![
+                target.path().to_string(),
+                link_form(&target).to_string(),
+                note_path.canonical().to_string(),
+            ],
+        )
+        .await;
         assert_eq!(hits == 1, *expected, "SQL: {spec} vs {note_path}");
         assert_eq!(
             target.matches(&note_path),
@@ -3208,16 +3331,14 @@ async fn an_0_18_index_self_heals_with_link_forms() {
     let db = NoteIndex::open(&file).await.unwrap();
     // One connection: the schema change and the row it allows must be seen
     // by the same connection.
-    let mut conn = db.pool().acquire().await.unwrap();
-    for sql in [
-        "UPDATE appData SET value = '0.18' WHERE name = 'version'",
-        "ALTER TABLE links DROP COLUMN form",
-        "INSERT INTO links (source, destination, dest_name) \
-         VALUES ('/a.md', 'work/dup.md', 'dup.md')",
-    ] {
-        sqlx::query(sql).execute(&mut *conn).await.unwrap();
-    }
-    drop(conn);
+    exec(
+        &db,
+        "UPDATE appData SET value = '0.18' WHERE name = 'version';
+         ALTER TABLE links DROP COLUMN form;
+         INSERT INTO links (source, destination, dest_name) \
+         VALUES ('/a.md', 'work/dup.md', 'dup.md');",
+    )
+    .await;
     db.close().await;
 
     let db = NoteIndex::open(&file).await.unwrap();
@@ -3225,16 +3346,15 @@ async fn an_0_18_index_self_heals_with_link_forms() {
         !db.ready(),
         "version mismatch must self-heal and await a resync"
     );
-    let version: String = sqlx::query_scalar("SELECT value FROM appData WHERE name = 'version'")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+    let version: String = select_one(
+        &db,
+        "SELECT value FROM appData WHERE name = 'version'",
+        vec![],
+    )
+    .await;
     assert_eq!(version, VERSION);
     assert_eq!(VERSION, "0.21");
-    let stale: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM links")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
+    let stale: i64 = select_one(&db, "SELECT COUNT(*) FROM links", vec![]).await;
     assert_eq!(stale, 0, "the old rows are dropped");
     db.apply(added(vec![note("/a.md", "[[work/dup]]")]))
         .await
@@ -3611,13 +3731,14 @@ async fn implicit_rows_are_typed_like_frontmatter_values() {
     ]))
     .await
     .unwrap();
-    let rows: Vec<(String, String, String, Option<f64>)> = sqlx::query_as(
+    let rows: Vec<(String, String, String, Option<f64>)> = select(
+        &db,
         "SELECT key, value_type, value_text, value_num FROM properties \
          WHERE path = '/journal/2026-03-14.md' ORDER BY key",
+        vec![],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )
-    .fetch_all(db.pool())
-    .await
-    .unwrap();
+    .await;
     let midnight = chrono::NaiveDate::from_ymd_opt(2026, 3, 14)
         .unwrap()
         .and_hms_opt(0, 0, 0)
@@ -3636,19 +3757,20 @@ async fn implicit_rows_are_typed_like_frontmatter_values() {
             ("kind".into(), "text".into(), "journal".into(), None),
         ]
     );
-    let keys: Vec<String> = sqlx::query_scalar(
+    let keys: Vec<String> = select(
+        &db,
         "SELECT key FROM property_keys WHERE path = '/journal/2026-03-14.md' ORDER BY key",
+        vec![],
+        |row| row.get(0),
     )
-    .fetch_all(db.pool())
-    .await
-    .unwrap();
+    .await;
     assert_eq!(keys, ["date", "kind"]);
-    let kind: String = sqlx::query_scalar(
+    let kind: String = select_one(
+        &db,
         "SELECT value_text FROM properties WHERE path = '/other.md' AND key = 'kind'",
+        vec![],
     )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    .await;
     assert_eq!(kind, "free");
 }
 
@@ -3694,11 +3816,12 @@ async fn open_wiki_layout() -> (tempfile::TempDir, NoteIndex) {
 }
 
 async fn kind_of(db: &NoteIndex, path: &str) -> String {
-    sqlx::query_scalar("SELECT value_text FROM properties WHERE path = ? AND key = 'kind'")
-        .bind(path)
-        .fetch_one(db.pool())
-        .await
-        .unwrap()
+    select_one(
+        db,
+        "SELECT value_text FROM properties WHERE path = ? AND key = 'kind'",
+        vec![path.to_string()],
+    )
+    .await
 }
 
 #[tokio::test]

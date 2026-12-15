@@ -9,11 +9,10 @@
 use kimun_core::error::VaultError;
 use kimun_core::nfs::VaultPath;
 use kimun_core::system::SystemPath;
+use kimun_core::workspace::Workspace;
 use kimun_core::{
-    IndexFile, NoteVault, WikiDeclaration, WikiInitOptions, WikiInitReport, normalize_path_text,
+    EditOrigin, WikiDeclaration, WikiInitOptions, WikiInitReport, normalize_path_text,
 };
-
-use crate::logic::preferences::vault_config;
 
 /// What the vault is, as far as the wiki goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,8 +233,8 @@ fn message(e: &VaultError) -> String {
 
 /// Read the wiki state of the vault at `workspace`. A vault that cannot open
 /// also maps to `Broken(message)`, so the section shows the message.
-pub async fn load(workspace: SystemPath, cache: Option<IndexFile>) -> Loaded {
-    let vault = match NoteVault::new(vault_config(workspace, cache)).await {
+pub async fn load(workspace: Workspace, cache_dir: SystemPath) -> Loaded {
+    let vault = match workspace.open(&cache_dir, EditOrigin::Person).await {
         Ok(vault) => vault,
         Err(e) => {
             return Loaded {
@@ -268,11 +267,12 @@ pub async fn load(workspace: SystemPath, cache: Option<IndexFile>) -> Loaded {
 /// Save `declaration` and make its folders and notes. Nothing is changed when
 /// core refuses the declaration.
 pub async fn apply(
-    workspace: SystemPath,
-    cache: Option<IndexFile>,
+    workspace: Workspace,
+    cache_dir: SystemPath,
     declaration: WikiDeclaration,
 ) -> Result<WikiInitReport, String> {
-    let vault = NoteVault::new(vault_config(workspace, cache))
+    let vault = workspace
+        .open(&cache_dir, EditOrigin::Person)
         .await
         .map_err(|e| message(&e))?;
     let result = vault.wiki_configure(declaration).await;
@@ -309,10 +309,11 @@ pub fn setup_message(result: Result<PaletteOutcome, String>) -> String {
 
 /// Set up a wiki with the default folders, or repair the one that exists.
 pub async fn setup_defaults(
-    workspace: SystemPath,
-    cache: Option<IndexFile>,
+    workspace: Workspace,
+    cache_dir: SystemPath,
 ) -> Result<PaletteOutcome, String> {
-    let vault = NoteVault::new(vault_config(workspace, cache))
+    let vault = workspace
+        .open(&cache_dir, EditOrigin::Person)
         .await
         .map_err(|e| message(&e))?;
     let result = vault.wiki_init(WikiInitOptions::default()).await;
@@ -606,17 +607,19 @@ mod tests {
     #[tokio::test]
     async fn load_maps_the_three_states() {
         let dir = TempDir::new().unwrap();
-        let loaded = load(ws(&dir), None).await;
+        let loaded = load(Workspace::new("test", ws(&dir)), ws(&dir)).await;
         assert_eq!(loaded.state, WikiState::NotAWiki);
         assert!(!loaded.schema_exists);
 
-        setup_defaults(ws(&dir), None).await.unwrap();
-        let loaded = load(ws(&dir), None).await;
+        setup_defaults(Workspace::new("test", ws(&dir)), ws(&dir))
+            .await
+            .unwrap();
+        let loaded = load(Workspace::new("test", ws(&dir)), ws(&dir)).await;
         assert_eq!(loaded.state, WikiState::Wiki(WikiDeclaration::defaults()));
         assert!(loaded.schema_exists);
 
         std::fs::write(declaration_file(&dir), "not = [valid").unwrap();
-        let loaded = load(ws(&dir), None).await;
+        let loaded = load(Workspace::new("test", ws(&dir)), ws(&dir)).await;
         assert!(matches!(loaded.state, WikiState::Broken(_)));
         assert!(!loaded.schema_exists);
     }
@@ -624,9 +627,11 @@ mod tests {
     #[tokio::test]
     async fn load_says_when_the_schema_note_is_missing() {
         let dir = TempDir::new().unwrap();
-        setup_defaults(ws(&dir), None).await.unwrap();
+        setup_defaults(Workspace::new("test", ws(&dir)), ws(&dir))
+            .await
+            .unwrap();
         std::fs::remove_file(dir.path().join("wiki").join("schema.md")).unwrap();
-        let loaded = load(ws(&dir), None).await;
+        let loaded = load(Workspace::new("test", ws(&dir)), ws(&dir)).await;
         assert!(matches!(loaded.state, WikiState::Wiki(_)));
         assert!(!loaded.schema_exists);
     }
@@ -635,7 +640,7 @@ mod tests {
     async fn load_of_a_missing_vault_is_broken_not_a_panic() {
         let dir = TempDir::new().unwrap();
         let gone = ws(&dir).join("nope");
-        let loaded = load(gone, None).await;
+        let loaded = load(Workspace::new("test", gone.clone()), gone).await;
         assert!(matches!(loaded.state, WikiState::Broken(_)));
         assert!(!loaded.schema_exists);
     }
@@ -644,23 +649,32 @@ mod tests {
     async fn apply_creates_the_layout_and_reports_it() {
         let dir = TempDir::new().unwrap();
         let d = WikiDeclaration::defaults();
-        let report = apply(ws(&dir), None, d.clone()).await.unwrap();
+        let report = apply(Workspace::new("test", ws(&dir)), ws(&dir), d.clone())
+            .await
+            .unwrap();
         assert!(report.entries.iter().any(|e| e.created));
         assert!(dir.path().join("wiki").join("sources").is_dir());
         assert!(dir.path().join("wiki").join("log.md").is_file());
         assert!(declaration_file(&dir).is_file());
-        assert_eq!(load(ws(&dir), None).await.state, WikiState::Wiki(d));
+        assert_eq!(
+            load(Workspace::new("test", ws(&dir)), ws(&dir)).await.state,
+            WikiState::Wiki(d)
+        );
     }
 
     #[tokio::test]
     async fn apply_with_a_note_in_the_way_fails_and_keeps_the_file() {
         let dir = TempDir::new().unwrap();
-        setup_defaults(ws(&dir), None).await.unwrap();
+        setup_defaults(Workspace::new("test", ws(&dir)), ws(&dir))
+            .await
+            .unwrap();
         let before = std::fs::read(declaration_file(&dir)).unwrap();
         std::fs::write(dir.path().join("other"), "a plain file").unwrap();
         let mut d = WikiDeclaration::defaults();
         d.sources = "/other".to_string();
-        let err = apply(ws(&dir), None, d).await.unwrap_err();
+        let err = apply(Workspace::new("test", ws(&dir)), ws(&dir), d)
+            .await
+            .unwrap_err();
         assert!(!err.is_empty());
         assert_eq!(before, std::fs::read(declaration_file(&dir)).unwrap());
     }
@@ -668,7 +682,9 @@ mod tests {
     #[tokio::test]
     async fn setup_defaults_creates_a_wiki() {
         let dir = TempDir::new().unwrap();
-        let outcome = setup_defaults(ws(&dir), None).await.unwrap();
+        let outcome = setup_defaults(Workspace::new("test", ws(&dir)), ws(&dir))
+            .await
+            .unwrap();
         let PaletteOutcome::Created(labels) = outcome else {
             panic!("expected Created, got {outcome:?}");
         };
@@ -680,9 +696,13 @@ mod tests {
     #[tokio::test]
     async fn setup_defaults_on_a_wiki_is_already_a_wiki() {
         let dir = TempDir::new().unwrap();
-        setup_defaults(ws(&dir), None).await.unwrap();
+        setup_defaults(Workspace::new("test", ws(&dir)), ws(&dir))
+            .await
+            .unwrap();
         assert_eq!(
-            setup_defaults(ws(&dir), None).await.unwrap(),
+            setup_defaults(Workspace::new("test", ws(&dir)), ws(&dir))
+                .await
+                .unwrap(),
             PaletteOutcome::AlreadyAWiki
         );
     }
@@ -692,7 +712,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::create_dir_all(dir.path().join(".kimun")).unwrap();
         std::fs::write(declaration_file(&dir), "not = [valid").unwrap();
-        let outcome = setup_defaults(ws(&dir), None).await.unwrap();
+        let outcome = setup_defaults(Workspace::new("test", ws(&dir)), ws(&dir))
+            .await
+            .unwrap();
         let PaletteOutcome::BrokenDeclaration(message) = outcome else {
             panic!("expected BrokenDeclaration, got {outcome:?}");
         };
@@ -706,9 +728,13 @@ mod tests {
     #[tokio::test]
     async fn setup_defaults_after_the_wiki_folder_was_deleted_reports_created() {
         let dir = TempDir::new().unwrap();
-        setup_defaults(ws(&dir), None).await.unwrap();
+        setup_defaults(Workspace::new("test", ws(&dir)), ws(&dir))
+            .await
+            .unwrap();
         std::fs::remove_dir_all(dir.path().join("wiki")).unwrap();
-        let outcome = setup_defaults(ws(&dir), None).await.unwrap();
+        let outcome = setup_defaults(Workspace::new("test", ws(&dir)), ws(&dir))
+            .await
+            .unwrap();
         let PaletteOutcome::Created(labels) = outcome else {
             panic!("expected Created, got {outcome:?}");
         };

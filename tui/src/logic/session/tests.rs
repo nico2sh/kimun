@@ -79,6 +79,38 @@ async fn disk(vault: &NoteVault, path: &str) -> String {
     vault.get_note_text(&VaultPath::new(path)).await.unwrap()
 }
 
+/// Wait for the next background save's report and apply it.
+async fn completion(f: &mut Fixture) -> Completion {
+    loop {
+        if let Some(AppMessage::AutosaveCompleted {
+            path,
+            saved_revision,
+            title,
+            error,
+            conflict,
+        }) = f.rx.recv().await
+        {
+            let done = SaveCompleted {
+                path,
+                saved_revision,
+                title,
+                error,
+                conflict,
+            };
+            return f.session.on_autosave_completed(done, Some(&mut f.ed));
+        }
+    }
+}
+
+/// Spawn a background save of the open note and apply its report.
+async fn autosave(f: &mut Fixture) -> Completion {
+    assert!(
+        f.session.spawn_autosave(Some(&f.ed), &f.tx),
+        "the autosave starts"
+    );
+    completion(f).await
+}
+
 // ---- Saving ----------------------------------------------------------------
 
 #[tokio::test]
@@ -141,24 +173,7 @@ async fn spawn_autosave_reports_a_completion_that_marks_the_buffer_clean() {
     let mut f = on_note("session-autosave").await;
     type_x(&mut f.ed);
     assert!(f.session.spawn_autosave(Some(&f.ed), &f.tx));
-    let Some(AppMessage::AutosaveCompleted {
-        path,
-        saved_revision,
-        title,
-        error,
-    }) = f.rx.recv().await
-    else {
-        panic!("expected AutosaveCompleted");
-    };
-    let done = f.session.on_autosave_completed(
-        SaveCompleted {
-            path,
-            saved_revision,
-            title,
-            error,
-        },
-        Some(&mut f.ed),
-    );
+    let done = completion(&mut f).await;
     assert!(done.is_open_note && done.wrote);
     assert_eq!(done.saved.unwrap().path, VaultPath::new("n.md"));
     assert!(!f.ed.is_dirty());
@@ -208,6 +223,7 @@ async fn a_completion_for_another_path_marks_nothing() {
             saved_revision: Some(f.ed.content_revision()),
             title: Some("other".into()),
             error: None,
+            conflict: None,
         },
         Some(&mut f.ed),
     );
@@ -235,6 +251,7 @@ async fn a_completion_for_an_older_revision_marks_nothing() {
             saved_revision: Some(old),
             title: Some("hi".into()),
             error: None,
+            conflict: None,
         },
         Some(&mut f.ed),
     );
@@ -483,6 +500,8 @@ async fn reload_replaces_a_clean_buffer() {
     assert_eq!(outcome, ReloadOutcome::Reloaded);
     assert_eq!(f.ed.get_text(), "+++\na = 1\n+++\nbody");
     assert!(!f.ed.is_dirty());
+    // The reload took the disk version: the next save writes.
+    edit_and_save(&mut f, "n.md", "x+++\na = 1\n+++\nbody").await;
 }
 
 #[tokio::test]
@@ -504,7 +523,7 @@ async fn reload_of_another_note_or_a_vanished_one() {
 }
 
 #[tokio::test]
-async fn removing_the_open_note_flushes_and_names_its_parent() {
+async fn removing_the_open_note_names_its_parent() {
     let mut f = fixture("session-removed").await;
     f.vault
         .create_note(&VaultPath::new("sub").append(&VaultPath::new("a.md")), "a")
@@ -517,30 +536,49 @@ async fn removing_the_open_note_flushes_and_names_its_parent() {
             &f.tx,
         )
         .await;
-    let outcome = f
-        .session
-        .on_removed(
-            &VaultPath::new("sub").append(&VaultPath::new("a.md")),
-            Some(&mut f.ed),
-        )
-        .await;
+    let outcome = f.session.on_removed(
+        &VaultPath::new("sub").append(&VaultPath::new("a.md")),
+        Some(&mut f.ed),
+    );
     assert_eq!(
         outcome,
         RemovedOutcome::OpenNoteRemoved {
-            saved: SaveOutcome::Clean,
             parent: VaultPath::new("sub"),
         }
     );
     let outcome = f
         .session
-        .on_removed(&VaultPath::new("n.md"), Some(&mut f.ed))
-        .await;
+        .on_removed(&VaultPath::new("n.md"), Some(&mut f.ed));
     assert_eq!(
         outcome,
         RemovedOutcome::NotOpen {
             parent: VaultPath::new("n.md").get_parent_path().0
         }
     );
+}
+
+/// The host flushes before its own delete or move; after it, the session
+/// writes nothing (not even a refused check), drops the typing and names no
+/// note, so no later save can bring the note back.
+#[tokio::test]
+async fn removing_the_open_note_discards_without_a_write() {
+    let mut f = deleted_outside("session-removed-discard").await;
+    assert!(f.ed.is_dirty(), "precondition: unsaved typing");
+    let outcome = f.session.on_removed(&n(), Some(&mut f.ed));
+    assert_eq!(
+        outcome,
+        RemovedOutcome::OpenNoteRemoved {
+            parent: n().get_parent_path().0,
+        }
+    );
+    assert!(!f.ed.is_dirty(), "the typing is discarded");
+    assert_eq!(f.session.conflict(), None, "no conflict opens");
+    assert!(f.session.path().is_root_or_empty());
+    assert_eq!(
+        f.session.save_now(Some(&mut f.ed)).await,
+        SaveOutcome::Clean
+    );
+    assert!(!f.vault.exists(&n()).await);
 }
 
 // ---- Fix wave: pending opens (F1) ---------------------------------------------
@@ -634,12 +672,12 @@ async fn a_second_switch_supersedes_the_first() {
     );
 }
 
-/// Pins HEAD's TUI behaviour (a documented hazard the GUI must avoid, not a
-/// rule): after a `NotFound` open the session names the missing path while
-/// the buffer still holds the old note and the old tick keeps running, so
-/// typing autosaves the old text into the missing path.
+/// After a `NotFound` open the session names the missing path while the
+/// buffer still holds the old note and the old tick keeps running. Typing
+/// there no longer creates the missing note: the session has no version of
+/// it, so the save refuses as `Gone`.
 #[tokio::test]
-async fn not_found_then_typing_saves_the_old_text_to_the_missing_path() {
+async fn not_found_then_typing_refuses_to_create_the_missing_path() {
     let mut f = on_note("session-notfound-type").await;
     let opening = f
         .session
@@ -652,14 +690,10 @@ async fn not_found_then_typing_saves_the_old_text_to_the_missing_path() {
     assert_eq!(f.ed.get_text(), "hi", "the old note's text stays");
     assert!(f.session.is_ticking(), "the old tick keeps running");
     type_x(&mut f.ed);
-    assert!(f.session.spawn_autosave(Some(&f.ed), &f.tx));
-    loop {
-        if let Some(AppMessage::AutosaveCompleted { saved_revision, .. }) = f.rx.recv().await {
-            assert!(saved_revision.is_some());
-            break;
-        }
-    }
-    assert_eq!(disk(&f.vault, "missing.md").await, "xhi");
+    let done = autosave(&mut f).await;
+    assert!(!done.wrote);
+    assert_eq!(done.conflict, Some(SaveConflict::Gone));
+    assert!(!f.vault.exists(&VaultPath::new("missing.md")).await);
 }
 
 // ---- Fix wave: one flush at a time (F2) ----------------------------------------
@@ -725,8 +759,7 @@ async fn removing_the_open_note_stops_the_tick() {
     let mut f = on_note("session-remove-tick").await;
     assert!(f.session.is_ticking());
     f.session
-        .on_removed(&VaultPath::new("n.md"), Some(&mut f.ed))
-        .await;
+        .on_removed(&VaultPath::new("n.md"), Some(&mut f.ed));
     assert!(!f.session.is_ticking());
 }
 
@@ -737,8 +770,7 @@ async fn a_closed_note_is_never_saved_to_its_old_path() {
     let mut f = on_note("session-close").await;
     f.vault.delete_note(&VaultPath::new("n.md")).await.unwrap();
     f.session
-        .on_removed(&VaultPath::new("n.md"), Some(&mut f.ed))
-        .await;
+        .on_removed(&VaultPath::new("n.md"), Some(&mut f.ed));
     f.session.close_note(Some(&mut f.ed));
     assert!(f.session.path().is_root_or_empty());
     assert_eq!(f.ed.get_text(), "");
@@ -758,7 +790,7 @@ async fn an_absolute_from_matches_the_relative_open_path() {
     let mut f = on_note("session-absolute").await;
     let from = VaultPath::new("n.md").absolute();
     assert!(matches!(
-        f.session.on_removed(&from, Some(&mut f.ed)).await,
+        f.session.on_removed(&from, Some(&mut f.ed)),
         RemovedOutcome::OpenNoteRemoved { .. }
     ));
 }
@@ -799,12 +831,13 @@ async fn a_rename_reloads_the_buffer_text() {
 
 #[tokio::test]
 async fn a_failed_background_save_hands_its_error_to_the_host() {
-    let f = on_note("session-save-error").await;
+    let mut f = on_note("session-save-error").await;
     let failed = || SaveCompleted {
         path: VaultPath::new("n.md"),
         saved_revision: None,
         title: None,
         error: Some("disk full".into()),
+        conflict: None,
     };
     let done = f.session.on_autosave_completed::<Editor>(failed(), None);
     assert!(!done.wrote);
@@ -835,6 +868,22 @@ async fn the_run_futures_are_send_and_static() {
     drop(read);
     let kind = f.session.open_kind(&VaultPath::new("n.md"));
     assert_send_static(&kind);
+    f.session.cancel_open();
+    f.vault
+        .save_note(&VaultPath::new("n.md"), "outside")
+        .await
+        .unwrap();
+    assert!(matches!(
+        f.session.save_now(Some(&mut f.ed)).await,
+        SaveOutcome::Conflict(SaveConflict::Changed)
+    ));
+    let resolve = f
+        .session
+        .begin_resolve(ConflictChoice::KeepBoth, &f.ed)
+        .unwrap()
+        .run();
+    assert_send_static(&resolve);
+    drop(resolve);
     let kind = classify_open(f.vault.clone(), VaultPath::new("n.md"));
     assert_send_static(&kind);
 }
@@ -912,4 +961,288 @@ async fn a_flush_given_back_keeps_the_background_save_it_took_over() {
     }
     assert!(finished.load(Ordering::SeqCst), "the save ran to its end");
     assert!(f.session.prepare_flush(Some(&f.ed)).is_ok());
+}
+
+// ---- Checked save: the session keeps the version (ADR 0091) ---------------------
+
+fn n() -> VaultPath {
+    VaultPath::new("n.md")
+}
+
+/// `on_note` with "x" typed and "outside" written to `n.md` by another
+/// writer: the next save refuses.
+async fn changed_outside(prefix: &str) -> Fixture {
+    let mut f = on_note(prefix).await;
+    type_x(&mut f.ed);
+    f.vault.save_note(&n(), "outside").await.unwrap();
+    f
+}
+
+/// `on_note` with "x" typed and `n.md` deleted by another program.
+async fn deleted_outside(prefix: &str) -> Fixture {
+    let mut f = on_note(prefix).await;
+    type_x(&mut f.ed);
+    f.vault.delete_note(&n()).await.unwrap();
+    f
+}
+
+/// Run `choice` on the open conflict, through all three steps.
+async fn resolve(f: &mut Fixture, choice: ConflictChoice) -> ResolveOutcome {
+    let req = f
+        .session
+        .begin_resolve(choice, &f.ed)
+        .expect("a conflict is open");
+    let done = req.run().await;
+    f.session.finish_resolve(done, &mut f.ed, &f.tx)
+}
+
+/// One more edit and an autosave that writes: the session holds the version
+/// that is on disk.
+async fn edit_and_save(f: &mut Fixture, path: &str, expected: &str) {
+    type_x(&mut f.ed);
+    let done = autosave(f).await;
+    assert!(done.wrote, "the save writes: {:?}", done.error);
+    assert_eq!(done.conflict, None);
+    assert_eq!(disk(&f.vault, path).await, expected);
+    assert!(!f.ed.is_dirty());
+}
+
+#[tokio::test]
+async fn an_outside_change_refuses_the_autosave_and_keeps_both_texts() {
+    let mut f = changed_outside("session-conflict-changed").await;
+    let done = autosave(&mut f).await;
+    assert!(!done.wrote);
+    assert!(done.is_open_note);
+    assert_eq!(done.conflict, Some(SaveConflict::Changed));
+    assert_eq!(f.session.conflict(), Some(SaveConflict::Changed));
+    assert_eq!(disk(&f.vault, "n.md").await, "outside", "nothing written");
+    assert_eq!(f.ed.get_text(), "xhi", "the person's text stays");
+    assert!(f.ed.is_dirty());
+}
+
+#[tokio::test]
+async fn a_deleted_note_refuses_the_autosave_with_gone() {
+    let mut f = deleted_outside("session-conflict-gone").await;
+    let done = autosave(&mut f).await;
+    assert!(!done.wrote);
+    assert_eq!(done.conflict, Some(SaveConflict::Gone));
+    assert_eq!(f.session.conflict(), Some(SaveConflict::Gone));
+    assert!(!f.vault.exists(&n()).await, "not created again");
+    assert!(f.ed.is_dirty());
+}
+
+#[tokio::test]
+async fn a_conflict_pauses_every_save_until_a_choice() {
+    let mut f = changed_outside("session-conflict-pause").await;
+    autosave(&mut f).await;
+    type_x(&mut f.ed);
+    assert!(
+        !f.session.spawn_autosave(Some(&f.ed), &f.tx),
+        "a tick or the Save chord declines"
+    );
+    assert!(f.session.prepare_save(Some(&f.ed)).is_none());
+    assert_eq!(
+        f.session.save_now(Some(&mut f.ed)).await,
+        SaveOutcome::Conflict(SaveConflict::Changed)
+    );
+    assert_eq!(disk(&f.vault, "n.md").await, "outside");
+    assert!(f.ed.is_dirty());
+}
+
+#[tokio::test]
+async fn a_refused_flush_writes_nothing() {
+    let mut f = changed_outside("session-conflict-flush").await;
+    assert_eq!(
+        f.session.save_now(Some(&mut f.ed)).await,
+        SaveOutcome::Conflict(SaveConflict::Changed)
+    );
+    assert_eq!(f.session.conflict(), Some(SaveConflict::Changed));
+    assert_eq!(disk(&f.vault, "n.md").await, "outside");
+    assert_eq!(f.ed.get_text(), "xhi");
+    assert!(f.ed.is_dirty());
+}
+
+#[tokio::test]
+async fn reload_takes_the_disk_text_and_its_version() {
+    let mut f = changed_outside("session-resolve-reload").await;
+    autosave(&mut f).await;
+    assert_eq!(
+        resolve(&mut f, ConflictChoice::Reload).await,
+        ResolveOutcome::Reloaded
+    );
+    assert_eq!(f.session.conflict(), None);
+    assert_eq!(f.ed.get_text(), "outside");
+    assert!(!f.ed.is_dirty());
+    assert!(f.session.is_ticking());
+    edit_and_save(&mut f, "n.md", "xoutside").await;
+}
+
+#[tokio::test]
+async fn overwrite_writes_the_buffer_and_saves_again_after() {
+    let mut f = changed_outside("session-resolve-overwrite").await;
+    autosave(&mut f).await;
+    assert_eq!(
+        resolve(&mut f, ConflictChoice::Overwrite).await,
+        ResolveOutcome::Overwritten
+    );
+    assert_eq!(f.session.conflict(), None);
+    assert_eq!(disk(&f.vault, "n.md").await, "xhi");
+    assert!(!f.ed.is_dirty());
+    edit_and_save(&mut f, "n.md", "xxhi").await;
+}
+
+/// A choice that fails leaves the conflict open, the person's text in the
+/// buffer, and a later choice still reachable. Staged as a Reload after the
+/// changed note was deleted too: the read fails.
+#[tokio::test]
+async fn a_failed_resolve_keeps_the_conflict_open() {
+    let mut f = changed_outside("session-resolve-failed").await;
+    autosave(&mut f).await;
+    f.vault.delete_note(&n()).await.unwrap();
+    let outcome = resolve(&mut f, ConflictChoice::Reload).await;
+    assert!(matches!(outcome, ResolveOutcome::Failed(_)), "{outcome:?}");
+    assert_eq!(f.session.conflict(), Some(SaveConflict::Changed));
+    assert_eq!(f.session.path(), &n());
+    assert_eq!(f.ed.get_text(), "xhi");
+    assert!(f.ed.is_dirty());
+    assert!(
+        !f.session.spawn_autosave(Some(&f.ed), &f.tx),
+        "saves still pause"
+    );
+    // The conflict is still there to answer: Overwrite writes the text.
+    assert_eq!(
+        resolve(&mut f, ConflictChoice::Overwrite).await,
+        ResolveOutcome::Overwritten
+    );
+    assert_eq!(f.session.conflict(), None);
+    assert_eq!(disk(&f.vault, "n.md").await, "xhi");
+}
+
+#[tokio::test]
+async fn keep_both_writes_the_copy_and_loads_the_disk_text() {
+    let mut f = changed_outside("session-resolve-keep-both").await;
+    autosave(&mut f).await;
+    let outcome = resolve(&mut f, ConflictChoice::KeepBoth).await;
+    let copy = n().conflict_copy();
+    assert_eq!(outcome, ResolveOutcome::KeptBoth { copy: copy.clone() });
+    assert_eq!(f.session.conflict(), None);
+    assert_eq!(f.vault.get_note_text(&copy).await.unwrap(), "xhi");
+    assert_eq!(f.ed.get_text(), "outside");
+    assert!(!f.ed.is_dirty());
+    assert_eq!(f.session.path(), &n(), "the open note stays open");
+    edit_and_save(&mut f, "n.md", "xoutside").await;
+}
+
+#[tokio::test]
+async fn save_again_writes_a_gone_note_at_its_old_path() {
+    let mut f = deleted_outside("session-resolve-save-again").await;
+    autosave(&mut f).await;
+    assert_eq!(
+        resolve(&mut f, ConflictChoice::SaveAgain).await,
+        ResolveOutcome::Overwritten
+    );
+    assert_eq!(f.session.conflict(), None);
+    assert_eq!(disk(&f.vault, "n.md").await, "xhi");
+    assert!(!f.ed.is_dirty());
+    edit_and_save(&mut f, "n.md", "xxhi").await;
+}
+
+#[tokio::test]
+async fn discard_closes_the_note_without_a_save() {
+    let mut f = deleted_outside("session-resolve-discard").await;
+    f.vault
+        .create_note(&VaultPath::new("m.md"), "other")
+        .await
+        .unwrap();
+    autosave(&mut f).await;
+    assert_eq!(
+        resolve(&mut f, ConflictChoice::Discard).await,
+        ResolveOutcome::Discarded {
+            parent: n().get_parent_path().0
+        }
+    );
+    assert_eq!(f.session.conflict(), None);
+    assert!(f.session.path().is_root_or_empty());
+    assert!(!f.vault.exists(&n()).await, "nothing written");
+    assert_eq!(f.ed.get_text(), "");
+    assert!(!f.session.is_ticking());
+    // The next note opens and saves as usual.
+    let opening = f
+        .session
+        .open(VaultPath::new("m.md"), Some(&mut f.ed), &f.tx)
+        .await;
+    assert_eq!(opening.saved, Some(SaveOutcome::Clean));
+    edit_and_save(&mut f, "m.md", "xother").await;
+}
+
+#[tokio::test]
+async fn a_save_after_a_rename_uses_the_new_version() {
+    let mut f = on_note("session-rename-version").await;
+    let to = VaultPath::new("r.md");
+    f.vault.rename_note(&n(), &to).await.unwrap();
+    // The rename may rewrite the note's text (self-links).
+    f.vault.save_note(&to, "rewritten").await.unwrap();
+    assert_eq!(
+        f.session
+            .on_renamed(&n(), &to, Some(&mut f.ed), &f.tx)
+            .await,
+        RenameOutcome::Retargeted(to.clone())
+    );
+    edit_and_save(&mut f, "r.md", "xrewritten").await;
+}
+
+/// A background save wrote and its report is still in the channel when a
+/// flush runs: the flush checks against the version that save wrote, not
+/// the one the session read, so the app's own save is never a conflict.
+#[tokio::test]
+async fn a_flush_after_an_unapplied_background_save_is_not_a_conflict() {
+    let mut f = on_note("session-flush-after-save").await;
+    type_x(&mut f.ed);
+    assert!(f.session.spawn_autosave(Some(&f.ed), &f.tx));
+    for _ in 0..100 {
+        if !f.session.is_autosave_in_flight() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !f.session.is_autosave_in_flight(),
+        "the background save finishes"
+    );
+    type_x(&mut f.ed);
+    assert!(matches!(
+        f.session.save_now(Some(&mut f.ed)).await,
+        SaveOutcome::Saved(_)
+    ));
+    assert_eq!(disk(&f.vault, "n.md").await, "xxhi");
+    // The late report changes nothing: the next save still writes.
+    completion(&mut f).await;
+    edit_and_save(&mut f, "n.md", "xxxhi").await;
+}
+
+/// A refused save before a switch stops it: the open note stays open with
+/// the person's text, and the other note is not read.
+#[tokio::test]
+async fn a_conflict_stops_the_composed_open() {
+    let mut f = changed_outside("session-conflict-open").await;
+    f.vault
+        .create_note(&VaultPath::new("m.md"), "other")
+        .await
+        .unwrap();
+    let opening = f
+        .session
+        .open(VaultPath::new("m.md"), Some(&mut f.ed), &f.tx)
+        .await;
+    assert_eq!(
+        opening,
+        Opening {
+            saved: Some(SaveOutcome::Conflict(SaveConflict::Changed)),
+            outcome: OpenResult::Stopped,
+        }
+    );
+    assert_eq!(f.session.path(), &n());
+    assert_eq!(f.session.conflict(), Some(SaveConflict::Changed));
+    assert_eq!(f.ed.get_text(), "xhi");
+    assert!(f.ed.is_dirty());
+    assert!(!f.session.is_open_pending());
 }

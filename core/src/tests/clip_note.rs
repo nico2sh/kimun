@@ -16,7 +16,7 @@ async fn vault_with(declared: bool) -> (TempDir, NoteVault) {
             .await
             .unwrap();
     }
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }
@@ -223,7 +223,7 @@ async fn plain_clip_cannot_write_outside_the_vault() {
     let root = parent.path().join("vault");
     std::fs::create_dir(&root).unwrap();
     let ws = crate::system::sys(&root);
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     let before = entries(parent.path());
     let result = vault

@@ -24,7 +24,7 @@
 
 use gpui_kit::{App, AppContext as _, Context, Entity, SharedString, Window};
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 use kimun_notes::logic::editor::claim::FollowTarget;
 use kimun_notes::logic::file_ops::{NoteOutcome, ShownPathEffect, effect_on};
 use kimun_notes::logic::layout_tree::GroupId;

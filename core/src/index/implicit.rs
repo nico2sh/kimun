@@ -1,9 +1,9 @@
 //! The implicit properties a note gets from where it sits in the vault:
 //! `date` for a journal entry and `kind` (`journal`, `wiki` or `free`).
 
-use sqlx::{Sqlite, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 
-use super::{NoteIndex, PropertyRow};
+use super::{execute_cached, query_rows, NoteIndex, PropertyRow};
 use crate::error::DBError;
 use crate::nfs::VaultPath;
 use crate::note::properties::PropertySet;
@@ -121,8 +121,8 @@ impl ImplicitKey {
 /// only when the stored rows are what the layout gave the old path `from`:
 /// anything else came from frontmatter and stays. (A frontmatter value that
 /// equals the old implicit one cannot be told apart and is rewritten too.)
-pub(super) async fn rederive_implicit(
-    tx: &mut Transaction<'_, Sqlite>,
+pub(super) fn rederive_implicit(
+    tx: &Transaction<'_>,
     implicit: &ImplicitProps,
     from: &VaultPath,
     to: &VaultPath,
@@ -135,24 +135,24 @@ pub(super) async fn rederive_implicit(
             continue;
         }
         let key = key.as_str();
-        let has_key: Option<(String,)> =
-            sqlx::query_as("SELECT key FROM property_keys WHERE path = ? AND key = ?")
-                .bind(&path)
-                .bind(key)
-                .fetch_optional(&mut **tx)
-                .await?;
+        let has_key: Option<String> = tx
+            .prepare_cached("SELECT key FROM property_keys WHERE path = ? AND key = ?")
+            .and_then(|mut stmt| {
+                stmt.query_row(params![path, key], |row| row.get(0))
+                    .optional()
+            })
+            .map_err(DBError::sqlite)?;
         let ours = match &old {
             None => has_key.is_none(),
             Some(value) => {
                 let expected = PropertyRow::rows(0, key.to_string(), value.clone());
-                let rows: Vec<(i64, String, String, Option<f64>)> = sqlx::query_as(
+                let rows: Vec<(i64, String, String, Option<f64>)> = query_rows(
+                    tx,
                     "SELECT list_index, value_type, value_text, value_num FROM properties \
                      WHERE path = ? AND key = ? ORDER BY list_index",
-                )
-                .bind(&path)
-                .bind(key)
-                .fetch_all(&mut **tx)
-                .await?;
+                    params![path, key],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
                 rows.len() == expected.len()
                     && rows.into_iter().zip(&expected).all(|(row, e)| {
                         PropertyRow::stored(row).is_some_and(|stored| stored.matches(e))
@@ -162,36 +162,36 @@ pub(super) async fn rederive_implicit(
         if !ours {
             continue;
         }
-        sqlx::query("DELETE FROM properties WHERE path = ? AND key = ?")
-            .bind(&path)
-            .bind(key)
-            .execute(&mut **tx)
-            .await?;
-        sqlx::query("DELETE FROM property_keys WHERE path = ? AND key = ?")
-            .bind(&path)
-            .bind(key)
-            .execute(&mut **tx)
-            .await?;
+        execute_cached(
+            tx,
+            "DELETE FROM properties WHERE path = ? AND key = ?",
+            params![path, key],
+        )?;
+        execute_cached(
+            tx,
+            "DELETE FROM property_keys WHERE path = ? AND key = ?",
+            params![path, key],
+        )?;
         if let Some(value) = new {
-            sqlx::query("INSERT INTO property_keys (path, key, value_type) VALUES (?, ?, ?)")
-                .bind(&path)
-                .bind(key)
-                .bind(value.kind().as_str())
-                .execute(&mut **tx)
-                .await?;
+            execute_cached(
+                tx,
+                "INSERT INTO property_keys (path, key, value_type) VALUES (?, ?, ?)",
+                params![path, key, value.kind().as_str()],
+            )?;
             for row in PropertyRow::rows(0, key.to_string(), value) {
-                sqlx::query(
+                execute_cached(
+                    tx,
                     "INSERT INTO properties (path, key, list_index, value_type, value_text, \
                      value_num) VALUES (?, ?, ?, ?, ?, ?)",
-                )
-                .bind(&path)
-                .bind(&row.key)
-                .bind(row.list_index)
-                .bind(row.value_type)
-                .bind(&row.value_text)
-                .bind(row.value_num)
-                .execute(&mut **tx)
-                .await?;
+                    params![
+                        path,
+                        row.key,
+                        row.list_index,
+                        row.value_type,
+                        row.value_text,
+                        row.value_num
+                    ],
+                )?;
             }
         }
     }
@@ -204,13 +204,26 @@ impl NoteIndex {
     /// marked as implicit, so a frontmatter `date` equal to the journal date
     /// of its own note cannot be told apart and counts as implicit.
     pub(crate) async fn has_explicit_date(&self) -> Result<bool, DBError> {
-        let rows: Vec<(String, i64, String, String, Option<f64>)> = sqlx::query_as(
-            "SELECT path, list_index, value_type, value_text, value_num FROM properties \
-             WHERE key = ? ORDER BY path, list_index",
-        )
-        .bind(ImplicitKey::Date.as_str())
-        .fetch_all(&self.pool)
-        .await?;
+        let rows: Vec<(String, i64, String, String, Option<f64>)> = self
+            .pool
+            .read(|conn| {
+                query_rows(
+                    conn,
+                    "SELECT path, list_index, value_type, value_text, value_num FROM properties \
+                     WHERE key = ? ORDER BY path, list_index",
+                    [ImplicitKey::Date.as_str()],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+            })
+            .await?;
         let date = ImplicitKey::Date;
         for (path, list_index, value_type, value_text, value_num) in rows {
             let expected = self

@@ -814,7 +814,6 @@ fn source_row(rank: usize, source: &AskSource, theme: &Theme) -> RichRow {
 mod tests {
     use super::*;
     use crate::ask::NoteRole;
-    use kimun_core::VaultConfig;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
@@ -835,9 +834,11 @@ mod tests {
     /// `TempDir` to keep the vault valid.
     async fn test_vault() -> (TempDir, NoteVault) {
         let dir = TempDir::new_in(crate::test_tmp::root()).unwrap();
-        let vault = NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-            .await
-            .unwrap();
+        let vault = NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+            dir.path(),
+        )))
+        .await
+        .unwrap();
         (dir, vault)
     }
 

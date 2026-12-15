@@ -9,11 +9,11 @@
 
 use std::collections::HashMap;
 
-use sqlx::sqlite::SqlitePool;
+use rusqlite::Connection;
 
 use super::search_filter::{Filter, FilterKind, MatchMode};
 use super::search_terms::{PropertyFilter, PropertyOp, PropertyTest, SearchTerms};
-use super::{add_membership_query, like_pattern};
+use super::{add_membership_query, like_pattern, query_rows};
 use crate::error::DBError;
 use crate::nfs::{with_note_extension, PATH_SEPARATOR};
 use crate::note::properties::date_in_text;
@@ -508,17 +508,17 @@ impl PartialEq for PropertySortValue {
 impl Eq for PropertySortValue {}
 
 /// Each note's first value (`list_index = 0`) of `key`, by canonical path.
-pub(super) async fn property_sort_keys(
-    pool: &SqlitePool,
+pub(super) fn property_sort_keys(
+    conn: &Connection,
     key: &str,
 ) -> Result<HashMap<String, PropertySortValue>, DBError> {
-    let rows: Vec<(String, String, String, Option<f64>)> = sqlx::query_as(
+    let rows: Vec<(String, String, String, Option<f64>)> = query_rows(
+        conn,
         "SELECT path, value_type, value_text, value_num FROM properties \
          WHERE key = ? AND list_index = 0",
-    )
-    .bind(key)
-    .fetch_all(pool)
-    .await?;
+        [key],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
     Ok(rows
         .into_iter()
         .map(|(path, ty, text, num)| {

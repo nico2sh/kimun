@@ -5,7 +5,7 @@
 //! returns there (spec rule 22). Each app maps the outcome to its own
 //! surfaces.
 
-use kimun_core::note::scan::{Footnotes, footnote_label_key};
+use kimun_core::toolkit::scan::{Footnotes, footnote_label_key};
 
 use super::PeekContent;
 use crate::logic::editor::claim::FollowTarget;
@@ -113,7 +113,7 @@ impl FootnoteTrail {
 mod tests {
     use super::*;
     use crate::logic::editor::footnote::note_footnotes;
-    use kimun_core::note::scan::LinkSpanKind;
+    use kimun_core::toolkit::scan::LinkSpanKind;
 
     fn marker(label: &str, row: usize, col: usize, defined: bool) -> FollowTarget {
         FollowTarget::FootnoteMarker {

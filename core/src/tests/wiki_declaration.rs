@@ -6,7 +6,7 @@ use crate::*;
 use tempfile::TempDir;
 
 async fn make_vault(dir: &std::path::Path) -> NoteVault {
-    NoteVault::new(VaultConfig::new(crate::system::sys(dir)))
+    NoteVault::new(VaultConfig::for_test(crate::system::sys(dir)))
         .await
         .unwrap()
 }
@@ -94,9 +94,10 @@ async fn vault_declaring_sources(sources: &str) -> (TempDir, NoteVault) {
     let source_dir = dir.path().join("sources");
     std::fs::create_dir_all(&source_dir).unwrap();
     std::fs::write(source_dir.join("a.md"), "source text").unwrap();
-    let vault = NoteVault::new(
-        VaultConfig::new(crate::system::sys(dir.path())).with_protected_sources(true),
-    )
+    let vault = NoteVault::new(VaultConfig {
+        origin: crate::EditOrigin::Automated,
+        ..VaultConfig::for_test(crate::system::sys(dir.path()))
+    })
     .await
     .unwrap();
     (dir, vault)

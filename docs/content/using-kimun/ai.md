@@ -130,7 +130,7 @@ If Ask proposed more than 15 changes, or a change that Kimün cannot use, the ca
 
 When you confirm, Kimün runs the ticked changes in the order that the card shows. The card lists new notes first, then the other changes, then the revises. A rename keeps its place. Kimün stops at the first change that fails. A failed revise therefore usually leaves the new notes and the other changes done. After the run, each line shows `done`, `failed:` with the reason, or `not run`. When you dismiss the card, it goes away and nothing changes. While the changes run, `r` does not ask again. While an answer is still coming or the changes run, `a n` does not start a new conversation. It shows `Ask is busy. Try again when the answer is done.` The `+` button of the desktop app is off then.
 
-Before Ask changes a note, it makes a backup of the note. A note that is open in the editor loads the change at once. If you typed in the note and did not save yet, the editor keeps your text. It tells you that the note changed on disk. When the editor saves your text, your text replaces the change.
+Before Ask changes a note, it makes a backup of the note. A note that is open in the editor loads the change at once. If you typed in the note and did not save yet, the editor keeps your text and asks you what to do. If Ask deletes an open note with unsaved typing, you lose that typing. See [When another program changes an open note](@/getting-started/configuration.md#when-another-program-changes-an-open-note).
 
 An added list item works like this:
 

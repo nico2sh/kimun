@@ -1,7 +1,7 @@
 use crate::keys::action_shortcuts::ActionShortcuts;
 use crate::keys::key_strike::KeyStrike;
 use crate::settings::themes::Theme;
-use crate::settings::workspace_config::WorkspaceConfig;
+use crate::settings::workspace_config::{WorkspaceConfig, WorkspaceEntry};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -25,9 +25,86 @@ pub enum SettingsError {
     System(#[from] kimun_core::system::SystemError),
 }
 
+/// Why [`update_registry_at`] or [`AppSettings::update_registry`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryUpdateError {
+    /// The registry refused the change. Nothing was written.
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
+    /// The configuration could not be read or written.
+    #[error("Couldn't save the workspaces: {0}")]
+    Settings(#[from] SettingsError),
+}
+
+/// Reads the configuration at `path` again, applies `change` to its registry,
+/// and writes it in one atomic write.
+///
+/// The read is the one [`AppSettings::update_gui_at`] does. The file is
+/// migrated in memory. A file that does not parse is an error, and it is never
+/// renamed to `.corrupt`. A missing file starts from the defaults. A `change`
+/// that fails writes nothing. Returns the change's value and the
+/// [`WrittenRegistry`].
+pub fn update_registry_at<T>(
+    path: PathBuf,
+    change: impl FnOnce(&mut WorkspaceRegistry) -> Result<T, RegistryError>,
+) -> Result<(T, WrittenRegistry), RegistryUpdateError> {
+    let mut settings = if path.exists() {
+        AppSettings::load_registry_source(path.clone())?
+    } else {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            system::create_dir(parent).map_err(SettingsError::from)?;
+        }
+        AppSettings::defaults_for_config_file(path.clone())
+    };
+    let current_before = settings.registry().current_name_raw().to_string();
+    let mut registry = settings.registry().clone();
+    let value = change(&mut registry)?;
+    settings.take_registry(registry);
+    settings.write_to_disk()?;
+    let mut written = settings.registry().clone();
+    written.resolve_against(&AppSettings::config_base_dir(&path));
+    Ok((
+        value,
+        WrittenRegistry {
+            registry: written,
+            current_before,
+            switch: false,
+        },
+    ))
+}
+
+/// A registry as [`update_registry_at`] wrote it. A running copy takes it
+/// with [`AppSettings::take_written_registry`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenRegistry {
+    /// The registry as written, with its paths resolved.
+    pub registry: WorkspaceRegistry,
+    /// The current pointer on disk before the change, as stored.
+    pub current_before: String,
+    /// The change was a switch that this copy made. This copy then takes
+    /// the written pointer, also when the disk pointed there already. Set it
+    /// with [`Self::as_switch`].
+    pub switch: bool,
+}
+
+impl WrittenRegistry {
+    /// Marks the change as a switch that this copy made.
+    pub fn as_switch(mut self) -> Self {
+        self.switch = true;
+        self
+    }
+}
+
+/// The registry of a copy without a workspace configuration.
+static EMPTY_REGISTRY: WorkspaceRegistry = WorkspaceRegistry::new();
+
 /// Shared settings handle — all screens and components reference the same instance.
 pub type SharedSettings = Arc<RwLock<AppSettings>>;
 use kimun_core::IndexFile;
+use kimun_core::error::VaultError;
+use kimun_core::workspace::{RegistryError, Workspace, WorkspaceRegistry};
 
 use self::history::HistoryFile;
 use self::session::SessionFile;
@@ -553,19 +630,19 @@ impl AppSettings {
     /// Whether the reader allowed remote images from `host`. The rule is the
     /// core one: an exact match, so a parent domain never allows a subdomain.
     pub fn host_allowed(&self, host: &str) -> bool {
-        kimun_core::note::host_listed(&self.remote_image_hosts, host)
+        kimun_core::toolkit::host_listed(&self.remote_image_hosts, host)
     }
 
     /// Allow remote images from `host`. Stores the normalized name. Returns
     /// true when the list changed. A blank or invalid host is ignored.
     pub fn allow_host(&mut self, host: &str) -> bool {
-        kimun_core::note::allow_host(&mut self.remote_image_hosts, host)
+        kimun_core::toolkit::allow_host(&mut self.remote_image_hosts, host)
     }
 
     /// Stop allowing remote images from `host`. Returns true when the list
     /// changed.
     pub fn forget_host(&mut self, host: &str) -> bool {
-        kimun_core::note::forget_host(&mut self.remote_image_hosts, host)
+        kimun_core::toolkit::forget_host(&mut self.remote_image_hosts, host)
     }
 
     pub fn theme_list(&self) -> Vec<Theme> {
@@ -662,13 +739,13 @@ impl AppSettings {
         themes
     }
 
-    /// Whether the startup update check is enabled. Lives in `GlobalConfig`;
-    /// defaults to on when no workspace config exists yet. Single source for
+    /// Whether the startup update check is enabled. Lives in `[global]`.
+    /// Defaults to on when no workspace config exists yet. Single source for
     /// the four read sites (startup, preferences, onboarding).
     pub fn update_check(&self) -> bool {
         self.workspace_config
             .as_ref()
-            .map(|wc| wc.global.update_check)
+            .map(|wc| wc.update_check)
             .unwrap_or(true)
     }
 
@@ -677,24 +754,21 @@ impl AppSettings {
     pub fn mouse(&self) -> bool {
         self.workspace_config
             .as_ref()
-            .map(|wc| wc.global.mouse)
+            .map(|wc| wc.mouse)
             .unwrap_or(true)
     }
 
-    /// Saves the settings. The `[gui]` table is the GUI's (ADR-0050 §5): it
-    /// is taken from the file as it is now, not from this copy, so a TUI
-    /// that loaded before the GUI's last layout change does not revert it.
-    /// A file that is missing or does not parse keeps this copy's table.
-    pub fn save_to_disk(&self) -> Result<(), SettingsError> {
+    /// Saves the settings. Two parts are taken from the file as it is now,
+    /// not from this copy. The `[gui]` table is the GUI's (ADR-0050 §5), so
+    /// a TUI that loaded before the GUI's last layout change does not revert
+    /// it. The registry changes only through [`Self::update_registry`]
+    /// (ADR-0090), so a save never brings back or drops a workspace. This
+    /// copy takes the registry on disk too, with the pointer rule of
+    /// [`Self::take_written_registry`]. A file that is missing or does not
+    /// parse keeps this copy's table and registry.
+    pub fn save_to_disk(&mut self) -> Result<(), SettingsError> {
         let path = self.get_config_file_path()?;
-        match Self::gui_on_disk(&path) {
-            Some(gui) if gui != self.gui => {
-                let mut fresh = self.clone();
-                fresh.gui = gui;
-                fresh.write_to_disk()
-            }
-            _ => self.write_to_disk(),
-        }
+        self.with_disk_tables(&path).write_to_disk()
     }
 
     /// [`Self::save_to_disk`], refusing to replace a config file that exists
@@ -702,7 +776,7 @@ impl AppSettings {
     /// (the GUI): what it could not read the user may still fix by hand, so
     /// it is never overwritten (nor renamed to `.corrupt`) on its behalf. A
     /// missing file is written.
-    pub fn save_to_disk_if_parsable(&self) -> Result<(), SettingsError> {
+    pub fn save_to_disk_if_parsable(&mut self) -> Result<(), SettingsError> {
         self.save_to_disk_if_parsable_with_gui(|_| {})
     }
 
@@ -710,8 +784,9 @@ impl AppSettings {
     /// table written (the one on disk, as [`Self::save_to_disk`] keeps it;
     /// this copy's when the file is missing): for a desktop-app setting
     /// that lives in `[gui]` and is saved with the preferences. One write.
+    /// The registry comes from the file, as in [`Self::save_to_disk`].
     pub fn save_to_disk_if_parsable_with_gui(
-        &self,
+        &mut self,
         edit: impl FnOnce(&mut gui::GuiSettings),
     ) -> Result<(), SettingsError> {
         let path = self.get_config_file_path()?;
@@ -723,13 +798,37 @@ impl AppSettings {
                     format!("{} does not parse ({e}); not overwritten", path.display()),
                 )));
             }
+            Self::check_workspace_tables(&path, &body)?;
         }
-        let mut fresh = self.clone();
-        if let Some(gui) = Self::gui_on_disk(&path) {
-            fresh.gui = gui;
-        }
+        let mut fresh = self.with_disk_tables(&path);
         edit(&mut fresh.gui);
         fresh.write_to_disk()
+    }
+
+    /// What a whole save writes: this copy, with the `[gui]` table and the
+    /// registry of the file at `path` when it exists and parses. This copy
+    /// takes that registry as well.
+    ///
+    /// A whole save does not move the pointer. So the disk pointer is passed
+    /// as both the pointer before and the pointer after, and this copy keeps
+    /// its own current workspace while that workspace is still on disk.
+    fn with_disk_tables(&mut self, path: &std::path::Path) -> AppSettings {
+        let mut fresh = self.clone();
+        if let Some(gui) = Self::gui_on_disk(path) {
+            fresh.gui = gui;
+        }
+        if let Some(disk) = Self::registry_on_disk(path)
+            && disk != *self.registry()
+        {
+            fresh.take_registry(disk.clone());
+            let current_before = disk.current_name_raw().to_string();
+            self.take_written_registry(WrittenRegistry {
+                registry: disk,
+                current_before,
+                switch: false,
+            });
+        }
+        fresh
     }
 
     /// The `[gui]` table of the config at `path`, when it exists and parses.
@@ -741,6 +840,53 @@ impl AppSettings {
         }
         let body = std::fs::read_to_string(path).ok()?;
         toml::from_str::<GuiOnly>(&body).ok().map(|g| g.gui)
+    }
+
+    /// The registry of the config at `path`, read as [`update_registry_at`]
+    /// reads it, when the file exists and parses. `None` also for a file
+    /// whose workspace tables do not parse, so that a save keeps this copy's
+    /// registry and not an empty one.
+    fn registry_on_disk(path: &std::path::Path) -> Option<WorkspaceRegistry> {
+        if !path.exists() {
+            return None;
+        }
+        let settings = Self::load_registry_source(path.to_path_buf()).ok()?;
+        Some(settings.registry().clone())
+    }
+
+    /// [`Self::load_read_only_migrated_from`] for a read whose registry is
+    /// written back. A file with `[global]` or `[workspaces]` tables that
+    /// do not parse is an error here, see [`Self::check_workspace_tables`].
+    fn load_registry_source(path: PathBuf) -> Result<Self, SettingsError> {
+        if path.exists() {
+            let body = std::fs::read_to_string(&path)?;
+            Self::check_workspace_tables(&path, &body)?;
+        }
+        Self::load_read_only_migrated_from(path)
+    }
+
+    /// Fails when `body` has a `[global]` or a `[workspaces]` table that does
+    /// not parse. `workspace_config` is a flattened `Option`, so serde reads
+    /// such a file as one without workspaces, with no error. Writing that
+    /// copy back would empty the registry on disk.
+    fn check_workspace_tables(path: &std::path::Path, body: &str) -> Result<(), SettingsError> {
+        // A body that is not TOML at all fails the full parse, which reports it.
+        let Ok(table) = toml::from_str::<toml::Table>(body) else {
+            return Ok(());
+        };
+        if !table.contains_key("global") && !table.contains_key("workspaces") {
+            return Ok(());
+        }
+        match toml::from_str::<WorkspaceConfig>(body) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(SettingsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "the workspaces in {} do not parse ({e}); not overwritten",
+                    path.display()
+                ),
+            ))),
+        }
     }
 
     /// Writes exactly these settings, `[gui]` included.
@@ -760,7 +906,7 @@ impl AppSettings {
 
         if !settings_file_path.exists() {
             let default_settings = Self::defaults_for_config_file(settings_file_path);
-            default_settings.save_to_disk()?;
+            default_settings.write_to_disk()?;
             Ok(default_settings)
         } else {
             let mut settings_file = File::open(&settings_file_path)?;
@@ -774,8 +920,10 @@ impl AppSettings {
                     // Resolve ~ and relative paths against the config file's
                     // directory (see `config_base_dir` for why it is canonicalized).
                     setting.resolve_paths(&Self::config_base_dir(&settings_file_path));
+                    // Exactly this copy: the migration may have repaired the
+                    // pointer, and a save would take the old one from the file.
                     if config_migration::ConfigMigration::run(&mut setting)? {
-                        setting.save_to_disk()?;
+                        setting.write_to_disk()?;
                     }
                     setting.merge_missing_default_bindings();
                     Ok(setting)
@@ -790,7 +938,7 @@ impl AppSettings {
                     let corrupt_path = settings_file_path.with_extension("toml.corrupt");
                     let _ = system::move_file(&settings_file_path, &corrupt_path);
                     let defaults = Self::defaults_for_config_file(settings_file_path);
-                    defaults.save_to_disk()?;
+                    defaults.write_to_disk()?;
                     Ok(defaults)
                 }
             }
@@ -866,8 +1014,9 @@ impl AppSettings {
         let mut settings = if path.exists() {
             // Parse errors come back as errors: no `.corrupt` rename here.
             // What `load_from_file` does after parsing; the write below
-            // saves the migration along with the edit.
-            Self::load_read_only_migrated_from(path)?
+            // saves the migration along with the edit. Workspace tables
+            // that do not parse are an error too: the write would drop them.
+            Self::load_registry_source(path)?
         } else {
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
@@ -894,7 +1043,7 @@ impl AppSettings {
         }
         if !path.exists() {
             let default_settings = Self::defaults_for_config_file(path);
-            default_settings.save_to_disk()?;
+            default_settings.write_to_disk()?;
             return Ok(default_settings);
         }
         let mut toml_str = String::new();
@@ -908,8 +1057,10 @@ impl AppSettings {
                 setting.resolve_paths(&Self::config_base_dir(&path));
 
                 // Run config migrations (keybinding moves, v3 onwards).
+                // Exactly this copy: the migration may have repaired the
+                // pointer, and a save would take the old one from the file.
                 if config_migration::ConfigMigration::run(&mut setting)? {
-                    setting.save_to_disk()?;
+                    setting.write_to_disk()?;
                 }
 
                 setting.merge_missing_default_bindings();
@@ -925,7 +1076,7 @@ impl AppSettings {
                 let corrupt_path = path.with_extension("toml.corrupt");
                 let _ = system::move_file(&path, &corrupt_path);
                 let defaults = Self::defaults_for_config_file(path);
-                defaults.save_to_disk()?;
+                defaults.write_to_disk()?;
                 Ok(defaults)
             }
         }
@@ -965,54 +1116,147 @@ impl AppSettings {
         self.key_bindings = KeyBindings::from_hashmap(current);
     }
 
-    /// Points the *selected* workspace entry at `workspace_path`, flagging a
-    /// reindex when that actually changes where its notes are.
-    ///
-    /// `name` is the entry to repoint; a name with no entry is a no-op.
-    pub fn set_workspace_path(&mut self, name: &str, workspace_path: PathBuf) {
-        let Some(entry) = self
-            .workspace_config
-            .as_mut()
-            .and_then(|wc| wc.workspaces.get_mut(name))
-        else {
-            return;
-        };
-        if *entry.effective_path() != workspace_path {
-            self.needs_indexing = true;
-        }
-        entry.path = workspace_path;
-        entry.resolved_path = None;
+    /// The registry, or an empty one without a workspace configuration.
+    pub fn registry(&self) -> &WorkspaceRegistry {
+        self.workspace_config
+            .as_ref()
+            .map_or(&EMPTY_REGISTRY, |wc| &wc.registry)
     }
 
-    /// Removes the active workspace entry so the user is prompted to choose a
-    /// new one.
+    /// Replaces this copy's registry, current pointer included. For a
+    /// registry a change wrote, use [`Self::take_written_registry`]. Creates
+    /// the workspace configuration, with `config_version` set to
+    /// [`CURRENT_CONFIG_VERSION`], when there is none.
     ///
-    /// Only the currently active entry is removed; other workspace entries are
-    /// preserved. After this call, `workspace_config` remains `Some` but
-    /// `get_current_workspace()` returns `None`.
+    /// Flags a reindex when the current workspace keeps its name and its
+    /// folder changed.
     ///
-    /// Deliberately leaves the index and history on disk, so re-adding the same
-    /// workspace later finds them again. See
-    /// [`crate::settings::delete_artifacts`] for the deletion that goes with an
-    /// intentional "remove this workspace".
-    pub fn clear_workspace(&mut self) {
-        if let Some(wc) = &mut self.workspace_config {
-            let key = wc.global.current_workspace.clone();
-            if !key.is_empty() {
-                wc.workspaces.remove(&key);
-            }
-            wc.global.current_workspace = String::new();
+    /// [`CURRENT_CONFIG_VERSION`]: config_migration::CURRENT_CONFIG_VERSION
+    pub fn take_registry(&mut self, registry: WorkspaceRegistry) {
+        let before = Self::current_folder(self.registry());
+        let after = Self::current_folder(&registry);
+        if let (Some(before), Some(after)) = (before, after)
+            && before.0 == after.0
+            && before.1 != after.1
+        {
+            self.needs_indexing = true;
         }
+        match self.workspace_config.as_mut() {
+            Some(wc) => wc.registry = registry,
+            None => {
+                self.config_version = config_migration::CURRENT_CONFIG_VERSION;
+                self.workspace_config = Some(WorkspaceConfig {
+                    registry,
+                    ..WorkspaceConfig::new_empty()
+                });
+            }
+        }
+    }
+
+    /// The current name and folder of `registry`.
+    fn current_folder(registry: &WorkspaceRegistry) -> Option<(String, PathBuf)> {
+        registry
+            .current()
+            .map(|(name, entry)| (name.to_string(), entry.effective_path().clone()))
+    }
+
+    /// [`update_registry_at`] on this copy's config file, then
+    /// [`Self::take_written_registry`]. A failure changes nothing in this copy.
+    pub fn update_registry<T>(
+        &mut self,
+        change: impl FnOnce(&mut WorkspaceRegistry) -> Result<T, RegistryError>,
+    ) -> Result<T, RegistryUpdateError> {
+        // A unit test without a config file would write the developer's own.
+        #[cfg(test)]
+        assert!(
+            self.config_file.is_some(),
+            "a test changes the registry of its own config file"
+        );
+        let path = self.get_config_file_path()?;
+        let (value, written) = update_registry_at(path, change)?;
+        self.take_written_registry(written);
+        Ok(value)
+    }
+
+    /// Makes `name` the current workspace, on disk and in this copy. Use it
+    /// for every switch, not [`Self::update_registry`]. The disk can point at
+    /// `name` already, because another app switched there. A plain change
+    /// then looks like no switch, and this copy keeps its own workspace.
+    pub fn switch_workspace(&mut self, name: &str) -> Result<(), RegistryUpdateError> {
+        #[cfg(test)]
+        assert!(
+            self.config_file.is_some(),
+            "a test changes the registry of its own config file"
+        );
+        let path = self.get_config_file_path()?;
+        let ((), written) = update_registry_at(path, |r| r.switch(name))?;
+        self.take_written_registry(written.as_switch());
+        Ok(())
+    }
+
+    /// Takes a registry that a change wrote, but keeps this copy's own
+    /// current workspace: the one this app has open. Another app can move the
+    /// pointer on disk, and this copy must not follow it silently.
+    ///
+    /// This copy takes the pointer from the written registry in four cases.
+    /// The change was a switch that this copy made
+    /// ([`WrittenRegistry::switch`]). The change pointed the disk at another
+    /// workspace (a switch, the first add). This copy's current workspace is
+    /// gone from the written registry. This copy has no current workspace.
+    ///
+    /// A rename keeps the file key of a workspace. So when this copy's
+    /// current name is gone, the entry with the same file key is the same
+    /// workspace under its new name, and this copy keeps it open. A rename
+    /// of the workspace current on disk moves the pointer on disk too, but
+    /// it is no switch. This copy keeps its own workspace then.
+    ///
+    /// Only memory follows this rule. The pointer on disk is the one written.
+    pub fn take_written_registry(&mut self, written: WrittenRegistry) {
+        let WrittenRegistry {
+            mut registry,
+            current_before,
+            switch,
+        } = written;
+        // A switch leaves the old target in the registry. A rename does not.
+        let switched_on_disk = current_before != registry.current_name_raw()
+            && (current_before.is_empty() || registry.contains(&current_before));
+        if !switch
+            && !switched_on_disk
+            && let Some((own, entry)) = self.registry().current()
+            && registry.switch(own).is_err()
+        {
+            let own_key = entry.file_key_or(own);
+            let renamed = registry
+                .entries()
+                .find(|(name, entry)| entry.file_key_or(name) == own_key)
+                .map(|(name, _)| name.to_string());
+            // Without a match the workspace is gone. The disk pointer stays.
+            if let Some(renamed) = renamed {
+                let _ = registry.switch(&renamed);
+            }
+        }
+        self.take_registry(registry);
+    }
+
+    /// The path of this copy's config file: the one it was loaded from, or
+    /// the default location.
+    pub fn config_file_path(&self) -> Result<PathBuf, SettingsError> {
+        self.get_config_file_path()
+    }
+
+    /// The current workspace, resolved. `None` without a current workspace.
+    /// `Err` when the entry's path cannot be used.
+    pub fn current_workspace(&self) -> Option<Result<Workspace, VaultError>> {
+        self.registry().current_workspace()
     }
 
     /// Resolve the active workspace's path. Returns `None` if no workspace is
     /// configured.
     pub fn resolve_workspace_path(&self) -> Option<SystemPath> {
         let raw = self
-            .workspace_config
-            .as_ref()
-            .and_then(|wc| wc.get_current_workspace())
-            .map(|entry| entry.effective_path().clone())?;
+            .registry()
+            .current()
+            .map(|(_, entry)| entry.effective_path().clone())?;
         // Config paths are made absolute by `resolve_paths` on load. One that
         // still is not cannot name a vault on this machine, so it is reported
         // as "no workspace" rather than opened relative to wherever the
@@ -1032,12 +1276,7 @@ impl AppSettings {
     fn resolve_paths(&mut self, base: &SystemPath) {
         // Workspace entries — populate resolved_path, keep original path intact.
         if let Some(ref mut wc) = self.workspace_config {
-            for entry in wc.workspaces.values_mut() {
-                let resolved = SystemPath::resolve(&entry.path, base).into_path_buf();
-                if resolved != entry.path {
-                    entry.resolved_path = Some(resolved);
-                }
-            }
+            wc.registry.resolve_against(base);
         }
         self.cache_dir_resolved = SystemPath::resolve(&self.cache_dir, base);
         self.history_dir_resolved = SystemPath::resolve(&self.history_dir, base);
@@ -1163,11 +1402,10 @@ impl AppSettings {
             .map(|name| self.history_for(&name))
     }
 
+    /// The stored current name, `None` when it is unset.
     pub fn current_workspace_name(&self) -> Option<String> {
-        self.workspace_config
-            .as_ref()
-            .map(|wc| wc.global.current_workspace.clone())
-            .filter(|s| !s.is_empty())
+        let raw = self.registry().current_name_raw();
+        (!raw.is_empty()).then(|| raw.to_string())
     }
 
     /// The directory workspace cache files live in.
@@ -1189,9 +1427,8 @@ impl AppSettings {
     ///
     /// [`WorkspaceEntry::file_key`]: workspace_config::WorkspaceEntry::file_key
     fn file_key_for(&self, workspace_name: &str) -> String {
-        self.workspace_config
-            .as_ref()
-            .and_then(|wc| wc.get_workspace(workspace_name))
+        self.registry()
+            .get(workspace_name)
             .map(|entry| entry.file_key_or(workspace_name))
             .unwrap_or_else(|| workspace_name.to_string())
     }
@@ -1241,6 +1478,16 @@ impl AppSettings {
         )
     }
 
+    /// The Index and History files of a removed entry, from its file key.
+    /// For the entry a registry change returned, after it left the registry.
+    pub fn artifacts_of(&self, name: &str, entry: &WorkspaceEntry) -> (IndexFile, HistoryFile) {
+        let key = entry.file_key_or(name);
+        (
+            IndexFile::in_dir(&self.cache_dir_resolved, &key),
+            HistoryFile::in_dir(&self.history_dir_resolved, &key),
+        )
+    }
+
     /// Returns the last-visited paths for the current workspace.
     pub fn current_last_paths(&self) -> Vec<VaultPath> {
         self.current_history()
@@ -1260,7 +1507,8 @@ impl AppSettings {
         scratch_dir: SystemPath,
     ) -> Self {
         let mut wc = WorkspaceConfig::new_empty();
-        wc.add_workspace(name.to_string(), workspace.clone().into_path_buf())
+        wc.registry
+            .add(name, workspace.clone().into_path_buf())
             .unwrap();
         Self {
             workspace_config: Some(wc),
@@ -1353,7 +1601,6 @@ mod test_paths {
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
-    use super::test_paths::absolute;
     use super::*;
 
     #[test]
@@ -1491,59 +1738,424 @@ Quit = ["ctrl&Q"]
         );
     }
 
+    /// The `[global]` and `[workspaces.*]` tables of the TOML file at `path`.
+    fn registry_tables(path: &std::path::Path) -> (toml::Value, toml::Value) {
+        let value: toml::Value = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        (value["global"].clone(), value["workspaces"].clone())
+    }
+
+    /// A config written by kimün 0.26 keeps its workspaces, its file keys and
+    /// its global switches, and a save writes the same two tables back.
     #[test]
-    fn clear_workspace_removes_the_current_workspace_entry() {
-        let mut settings = AppSettings::default();
-        let mut wc = WorkspaceConfig::new_empty();
-        wc.add_workspace("vault1".to_string(), absolute("/tmp/vault1"))
-            .unwrap();
-        settings.workspace_config = Some(wc);
-        // Assert precondition: add_workspace auto-selects the first workspace
+    fn a_026_config_keeps_its_workspaces_and_keys() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let work = test_paths::absolute_toml("/notes/work");
+        let legacy = test_paths::absolute_toml("/notes/legacy");
+        std::fs::write(
+            &path,
+            format!(
+                "config_version = 8\n\
+                 [global]\n\
+                 current_workspace = \"work\"\n\
+                 update_check = false\n\
+                 mouse = false\n\
+                 [workspaces.work]\n\
+                 path = \"{work}\"\n\
+                 created = \"2025-01-01T00:00:00Z\"\n\
+                 file_key = \"a1b2c3d4e5f6\"\n\
+                 [workspaces.legacy]\n\
+                 path = \"{legacy}\"\n\
+                 created = \"2025-01-02T00:00:00Z\"\n\
+                 [gui]\n\
+                 layout_preset = \"mine\"\n\
+                 [key_bindings]\n\
+                 Quit = [\"ctrl&Q\"]\n"
+            ),
+        )
+        .unwrap();
+        let before = registry_tables(&path);
+
+        let mut s = AppSettings::load_from_file(path.clone()).unwrap();
+        assert_eq!(s.registry().current_name(), Some("work"));
         assert_eq!(
-            settings
-                .workspace_config
-                .as_ref()
+            s.registry().get("work").unwrap().file_key.as_deref(),
+            Some("a1b2c3d4e5f6")
+        );
+        assert_eq!(s.registry().get("legacy").unwrap().file_key, None);
+        assert!(!s.update_check() && !s.mouse());
+
+        s.save_to_disk().unwrap();
+        assert_eq!(registry_tables(&path), before);
+    }
+
+    /// Two copies of the settings loaded from one file: each registry change
+    /// starts from the file, so neither loses the other's workspace.
+    #[test]
+    fn two_copies_keep_each_others_workspaces() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let dir1 = test_paths::absolute("/notes/one");
+        let dir2 = test_paths::absolute("/notes/two");
+        let mut a = AppSettings::load_from_file(path.clone()).unwrap();
+        let mut b = AppSettings::load_from_file(path.clone()).unwrap();
+
+        a.update_registry(|r| r.add("one", dir1)).unwrap();
+        b.update_registry(|r| r.add("two", dir2)).unwrap();
+
+        let disk = AppSettings::load_from_file(path).unwrap();
+        assert!(disk.registry().contains("one") && disk.registry().contains("two"));
+        assert!(b.registry().contains("one"), "b took the written registry");
+    }
+
+    /// A config at `path` with "one" and "two", "one" current.
+    fn one_and_two(path: &std::path::Path) {
+        let mut s = AppSettings::load_from_file(path.to_path_buf()).unwrap();
+        s.update_registry(|r| r.add("one", test_paths::absolute("/notes/one")))
+            .unwrap();
+        s.update_registry(|r| r.add("two", test_paths::absolute("/notes/two")))
+            .unwrap();
+    }
+
+    /// Another copy switching on disk does not move this copy off the
+    /// workspace it has open.
+    #[test]
+    fn a_change_keeps_this_copys_open_workspace() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        one_and_two(&path);
+        let mut a = AppSettings::load_from_file(path.clone()).unwrap();
+        let mut b = AppSettings::load_from_file(path.clone()).unwrap();
+
+        b.update_registry(|r| r.switch("two")).unwrap();
+        a.update_registry(|r| r.add("three", test_paths::absolute("/notes/three")))
+            .unwrap();
+
+        assert_eq!(a.registry().current_name(), Some("one"));
+        assert!(a.registry().contains("three"));
+        let disk = AppSettings::load_from_file(path).unwrap();
+        assert_eq!(disk.registry().current_name(), Some("two"));
+    }
+
+    /// A switch made through this copy moves its own pointer.
+    #[test]
+    fn a_switch_through_this_copy_moves_its_pointer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        one_and_two(&path);
+        let mut a = AppSettings::load_from_file(path).unwrap();
+
+        a.update_registry(|r| r.switch("two")).unwrap();
+
+        assert_eq!(a.registry().current_name(), Some("two"));
+    }
+
+    /// When this copy's current workspace is gone from the file, it takes
+    /// the pointer on disk.
+    #[test]
+    fn a_removed_current_falls_back_to_the_disk_pointer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        one_and_two(&path);
+        let mut a = AppSettings::load_from_file(path.clone()).unwrap();
+        let mut b = AppSettings::load_from_file(path).unwrap();
+
+        b.update_registry(|r| r.switch("two")).unwrap();
+        b.update_registry(|r| r.remove("one")).unwrap();
+        a.update_registry(|r| r.add("three", test_paths::absolute("/notes/three")))
+            .unwrap();
+
+        assert_eq!(a.registry().current_name(), Some("two"));
+    }
+
+    /// Renaming the workspace this copy has open keeps it open, also when
+    /// another copy moved the pointer on disk to a different workspace.
+    #[test]
+    fn renaming_the_open_workspace_keeps_it_open_when_the_disk_pointer_differs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        one_and_two(&path);
+        let mut a = AppSettings::load_from_file(path.clone()).unwrap();
+        let mut b = AppSettings::load_from_file(path.clone()).unwrap();
+
+        b.update_registry(|r| r.switch("two")).unwrap();
+        a.update_registry(|r| r.rename("one", "job")).unwrap();
+
+        assert_eq!(a.registry().current_name(), Some("job"));
+        let disk = AppSettings::load_from_file(path).unwrap();
+        assert_eq!(disk.registry().current_name(), Some("two"));
+    }
+
+    /// Renaming the workspace current on disk is no switch: this copy keeps
+    /// its own workspace open.
+    #[test]
+    fn renaming_the_disk_current_workspace_keeps_this_copys_own() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        one_and_two(&path);
+        let mut a = AppSettings::load_from_file(path.clone()).unwrap();
+        let mut b = AppSettings::load_from_file(path.clone()).unwrap();
+
+        b.update_registry(|r| r.switch("two")).unwrap();
+        a.update_registry(|r| r.rename("two", "job")).unwrap();
+
+        assert_eq!(a.registry().current_name(), Some("one"));
+        let disk = AppSettings::load_from_file(path).unwrap();
+        assert_eq!(disk.registry().current_name(), Some("job"));
+    }
+
+    /// Renaming the workspace this copy has open, when both pointers agree,
+    /// moves both to the new name.
+    #[test]
+    fn renaming_the_open_workspace_moves_both_pointers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        one_and_two(&path);
+        let mut a = AppSettings::load_from_file(path.clone()).unwrap();
+
+        a.update_registry(|r| r.rename("one", "job")).unwrap();
+
+        assert_eq!(a.registry().current_name(), Some("job"));
+        let disk = AppSettings::load_from_file(path).unwrap();
+        assert_eq!(disk.registry().current_name(), Some("job"));
+    }
+
+    /// Another copy points the disk at "two". This copy, on "one", switches
+    /// to "two": the disk pointer does not move, but this copy does.
+    #[test]
+    fn switching_to_the_disk_current_workspace_moves_this_copy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        one_and_two(&path);
+        let mut a = AppSettings::load_from_file(path.clone()).unwrap();
+        let mut b = AppSettings::load_from_file(path.clone()).unwrap();
+
+        b.update_registry(|r| r.switch("two")).unwrap();
+        a.switch_workspace("two").unwrap();
+
+        assert_eq!(a.registry().current_name(), Some("two"));
+        let disk = AppSettings::load_from_file(path).unwrap();
+        assert_eq!(disk.registry().current_name(), Some("two"));
+    }
+
+    /// A change the registry refuses leaves the file as it was.
+    #[test]
+    fn a_refused_change_writes_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut s = AppSettings::load_from_file(path.clone()).unwrap();
+        s.update_registry(|r| r.add("one", test_paths::absolute("/notes/one")))
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let refused = s.update_registry(|r| r.switch("nope"));
+
+        assert!(matches!(
+            refused,
+            Err(RegistryUpdateError::Registry(
+                RegistryError::NotFound { .. }
+            ))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// A save of the whole settings takes the registry from the file. A
+    /// workspace another copy added stays, and this copy takes it too.
+    #[test]
+    fn save_keeps_the_registry_on_disk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut a = AppSettings::load_from_file(path.clone()).unwrap();
+        let mut b = AppSettings::load_from_file(path.clone()).unwrap();
+
+        a.update_registry(|r| r.add("one", test_paths::absolute("/notes/one")))
+            .unwrap();
+        b.theme = "Gruvbox Light".to_string();
+        b.save_to_disk().unwrap();
+
+        let disk = AppSettings::load_from_file(path).unwrap();
+        assert!(disk.registry().contains("one"));
+        assert_eq!(disk.theme, "Gruvbox Light");
+        assert!(b.registry().contains("one"), "b took the registry on disk");
+    }
+
+    /// A hand-written config whose workspace has no `created`, as in the
+    /// configuration docs, keeps its workspaces through a whole save.
+    #[test]
+    fn a_config_without_created_keeps_its_workspaces_through_a_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let current = config_migration::CURRENT_CONFIG_VERSION;
+        std::fs::write(
+            &path,
+            format!(
+                "config_version = {current}\n\n[global]\ncurrent_workspace = \"default\"\n\n\
+                 [workspaces.default]\npath = \"notes\"\n"
+            ),
+        )
+        .unwrap();
+        let mut settings = AppSettings::load_from_file(path.clone()).unwrap();
+        assert!(settings.registry().contains("default"));
+
+        settings.theme = "Gruvbox Light".to_string();
+        settings.save_to_disk().unwrap();
+
+        assert!(settings.registry().contains("default"));
+        let disk = AppSettings::load_from_file(path).unwrap();
+        assert!(disk.registry().contains("default"));
+        assert_eq!(disk.registry().current_name(), Some("default"));
+        assert_eq!(disk.theme, "Gruvbox Light");
+    }
+
+    /// Writes a config whose `[workspaces.broken]` table does not parse, and
+    /// returns its body.
+    fn write_broken_workspace_table(path: &std::path::Path) -> String {
+        let current = config_migration::CURRENT_CONFIG_VERSION;
+        let body = format!(
+            "config_version = {current}\n\n[global]\ncurrent_workspace = \"broken\"\n\n\
+             [workspaces.broken]\npath = 5\n"
+        );
+        std::fs::write(path, &body).unwrap();
+        body
+    }
+
+    /// A config with a workspace table that does not parse is not
+    /// overwritten by a registry change, and the change is an error.
+    #[test]
+    fn a_registry_change_leaves_a_broken_workspace_table_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let body = write_broken_workspace_table(&path);
+
+        let result = update_registry_at(path.clone(), |r| {
+            r.add("one", test_paths::absolute("/notes/one"))
+        });
+
+        assert!(
+            matches!(result, Err(RegistryUpdateError::Settings(_))),
+            "got {result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    }
+
+    /// A whole save over a config with a broken workspace table keeps this
+    /// copy's registry, in memory and on disk, and not an empty one.
+    #[test]
+    fn a_save_over_a_broken_workspace_table_keeps_this_copys_registry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = AppSettings::load_from_file(path.clone()).unwrap();
+        settings
+            .update_registry(|r| r.add("one", test_paths::absolute("/notes/one")))
+            .unwrap();
+        write_broken_workspace_table(&path);
+
+        settings.save_to_disk().unwrap();
+
+        assert!(settings.registry().contains("one"));
+        let disk = AppSettings::load_from_file(path).unwrap();
+        assert!(disk.registry().contains("one"));
+    }
+
+    /// The read-only frontends refuse to write over a broken workspace
+    /// table: the GUI's save and its `[gui]` edit.
+    #[test]
+    fn read_only_saves_leave_a_broken_workspace_table_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let body = write_broken_workspace_table(&path);
+        let mut copy = AppSettings::load_read_only_migrated_from(path.clone()).unwrap();
+
+        assert!(copy.save_to_disk_if_parsable().is_err());
+        assert!(
+            AppSettings::update_gui_at(path.clone(), |gui| gui.set_layout_preset(Some("b")))
+                .is_err()
+        );
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    }
+
+    /// A config with no workspaces yet still takes a registry change.
+    #[test]
+    fn a_registry_change_works_on_an_empty_registry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = AppSettings::load_from_file(path.clone()).unwrap();
+        settings.workspace_config = Some(WorkspaceConfig::new_empty());
+        settings.save_to_disk().unwrap();
+
+        update_registry_at(path.clone(), |r| {
+            r.add("one", test_paths::absolute("/notes/one"))
+        })
+        .unwrap();
+
+        assert!(
+            AppSettings::load_from_file(path)
                 .unwrap()
-                .global
-                .current_workspace,
-            "vault1"
-        );
-        settings.clear_workspace();
-        let wc = settings.workspace_config.as_ref().unwrap();
-        assert!(
-            wc.workspaces.is_empty(),
-            "workspace entry should be removed"
-        );
-        assert!(
-            wc.global.current_workspace.is_empty(),
-            "current_workspace should be empty"
+                .registry()
+                .contains("one")
         );
     }
 
+    /// A whole save writes the pointer on disk, and this copy keeps the
+    /// workspace it has open.
     #[test]
-    fn clear_workspace_preserves_other_workspaces() {
-        let mut settings = AppSettings::default();
-        let mut wc = WorkspaceConfig::new_empty();
-        wc.add_workspace("vault1".to_string(), absolute("/tmp/vault1"))
-            .unwrap();
-        wc.add_workspace("vault2".to_string(), PathBuf::from("/tmp/vault2"))
-            .unwrap();
-        wc.global.current_workspace = "vault1".to_string();
-        settings.workspace_config = Some(wc);
-        settings.clear_workspace();
-        let wc = settings.workspace_config.as_ref().unwrap();
-        assert!(
-            !wc.workspaces.contains_key("vault1"),
-            "active workspace should be removed"
-        );
-        assert!(
-            wc.workspaces.contains_key("vault2"),
-            "other workspaces should be preserved"
-        );
-        assert!(
-            wc.global.current_workspace.is_empty(),
-            "current_workspace should be empty"
-        );
+    fn save_keeps_this_copys_open_workspace() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        one_and_two(&path);
+        let mut a = AppSettings::load_from_file(path.clone()).unwrap();
+        let mut b = AppSettings::load_from_file(path.clone()).unwrap();
+
+        b.update_registry(|r| r.switch("two")).unwrap();
+        a.theme = "Gruvbox Light".to_string();
+        a.save_to_disk().unwrap();
+
+        assert_eq!(a.registry().current_name(), Some("one"));
+        let disk = AppSettings::load_from_file(path).unwrap();
+        assert_eq!(disk.registry().current_name(), Some("two"));
+    }
+
+    /// The load writes a migration at once. A pointer the migration repaired
+    /// is written as repaired, not taken back from the file.
+    #[test]
+    fn a_migration_write_keeps_the_repaired_pointer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let a = test_paths::absolute_toml("/notes/a");
+        std::fs::write(
+            &path,
+            format!(
+                "config_version = {}\n\
+                 [global]\n\
+                 current_workspace = \"gone\"\n\
+                 [workspaces.a]\n\
+                 path = \"{a}\"\n\
+                 created = \"2025-01-01T00:00:00Z\"\n",
+                config_migration::CURRENT_CONFIG_VERSION
+            ),
+        )
+        .unwrap();
+
+        AppSettings::load_from_file(path.clone()).unwrap();
+
+        let (global, _) = registry_tables(&path);
+        assert_eq!(global["current_workspace"].as_str(), Some("a"));
+    }
+
+    /// A config that does not parse is reported, not replaced and not renamed.
+    #[test]
+    fn an_unparsable_config_is_not_replaced() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut s = AppSettings::load_from_file(path.clone()).unwrap();
+        std::fs::write(&path, "this is [not toml").unwrap();
+
+        let result = s.update_registry(|r| r.add("one", test_paths::absolute("/notes/one")));
+
+        assert!(matches!(result, Err(RegistryUpdateError::Settings(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "this is [not toml");
+        assert!(!path.with_extension("toml.corrupt").exists());
     }
 }
 
@@ -1794,8 +2406,7 @@ created = "2026-01-01T00:00:00Z"
         let mut settings: AppSettings = toml::from_str(&toml).unwrap();
         settings.resolve_paths(&SystemPath::try_absolute(base.path()).unwrap());
 
-        let wc = settings.workspace_config.as_ref().unwrap();
-        let entry = wc.workspaces.get("test").unwrap();
+        let entry = settings.registry().get("test").unwrap();
         // Original path preserved
         assert_eq!(entry.path, PathBuf::from("notes"));
         // Resolved path is absolute
@@ -2052,7 +2663,7 @@ created = "2026-01-01T00:00:00Z"
         let path = config_dir.join("config.toml");
         let body = "not = valid toml [[[";
         std::fs::write(&path, body).unwrap();
-        let settings = AppSettings {
+        let mut settings = AppSettings {
             config_file: Some(path.clone()),
             ..AppSettings::default()
         };
@@ -2107,7 +2718,8 @@ created = "2026-01-01T00:00:00Z"
         copy.gui
             .set_reduce_motion(crate::settings::gui::ReduceMotion::Reduce);
 
-        copy.save_to_disk_if_parsable_with_gui(|gui| gui.apply_changes(&before, &copy.gui))
+        let wanted = copy.gui.clone();
+        copy.save_to_disk_if_parsable_with_gui(|gui| gui.apply_changes(&before, &wanted))
             .unwrap();
 
         let back = AppSettings::load_read_only_from(path).unwrap();
@@ -2138,8 +2750,7 @@ created = "2026-01-01T00:00:00Z"
         let mut settings: AppSettings = toml::from_str(&toml).unwrap();
         settings.resolve_paths(&SystemPath::try_absolute(absolute("/config")).unwrap());
 
-        let wc = settings.workspace_config.as_ref().unwrap();
-        let entry = wc.workspaces.get("test").unwrap();
+        let entry = settings.registry().get("test").unwrap();
         // No resolved_path needed for already-absolute paths
         assert!(entry.resolved_path.is_none());
         assert_eq!(*entry.effective_path(), absolute("/absolute/notes"));

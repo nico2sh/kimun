@@ -84,7 +84,7 @@ fn touches(scope: &Range<usize>, shown: &[Range<usize>]) -> bool {
 mod tests {
     use super::*;
     use crate::nfs::VaultPath;
-    use crate::note::{note_facets, FacetKind};
+    use crate::note::facets::{note_facets, FacetKind};
 
     fn facets(text: &str) -> NoteFacets {
         note_facets(text, &VaultPath::new("/n.md"))

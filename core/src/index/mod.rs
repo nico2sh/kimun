@@ -3,6 +3,7 @@ pub(crate) mod file;
 mod filters;
 mod implicit;
 mod match_expr;
+mod pool;
 pub(crate) mod query_lexer;
 pub(crate) mod search_filter;
 pub(crate) mod search_terms;
@@ -10,7 +11,6 @@ pub(crate) mod search_terms;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 pub(crate) use cards::IndexedCard;
 use cards::{bulk_delete_content, card_slot, replace_cards, CardSlot, RowKind};
@@ -23,10 +23,11 @@ use implicit::rederive_implicit;
 pub(crate) use implicit::ImplicitProps;
 use log::{debug, error};
 use match_expr::{add_fts_query, scoring_match_expression};
+use pool::IndexPool;
+use rusqlite::types::ToSql;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Transaction};
 use search_filter::{Filter, FilterKind, MatchMode};
 use search_terms::{LabelFilter, OrderBy, SearchTerms};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
-use sqlx::{Row, Sqlite, Transaction};
 
 use crate::nfs::synonyms::Synonyms;
 use crate::note::properties::{
@@ -37,14 +38,12 @@ use crate::note::{
     ContentChunk, LinkType, NoteContentData, NoteDetails, PropertyKind, PropertyValue,
 };
 
-fn row_to_note_entry(
-    row: &sqlx::sqlite::SqliteRow,
-) -> Result<(NoteEntryData, NoteContentData), DBError> {
-    let path: String = row.try_get("path")?;
-    let title: String = row.try_get("title")?;
-    let size: i64 = row.try_get("size")?;
-    let modified: i64 = row.try_get("modified")?;
-    let hash: String = row.try_get("hash")?;
+fn row_to_note_entry(row: &Row<'_>) -> rusqlite::Result<(NoteEntryData, NoteContentData)> {
+    let path: String = row.get("path")?;
+    let title: String = row.get("title")?;
+    let size: i64 = row.get("size")?;
+    let modified: i64 = row.get("modified")?;
+    let hash: String = row.get("hash")?;
 
     let hash_val: u64 = hash.parse().unwrap_or_else(|e| {
         // A non-numeric hash means a corrupt row (or schema drift). Falling
@@ -70,6 +69,81 @@ fn row_to_note_entry(
 }
 
 use super::error::DBError;
+
+/// Runs `sql` through the connection's statement cache and maps every row
+/// with `map`. For SQL whose text does not change between calls; a query
+/// built per call goes through [`query_rows_uncached`].
+fn query_rows<T, P, F>(conn: &Connection, sql: &str, params: P, map: F) -> Result<Vec<T>, DBError>
+where
+    P: rusqlite::Params,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = conn.prepare_cached(sql).map_err(DBError::sqlite)?;
+    let rows = stmt.query_map(params, map).map_err(DBError::sqlite)?;
+    rows.collect::<Result<_, _>>().map_err(DBError::sqlite)
+}
+
+/// [`query_rows`] for SQL built per call (a search, a chunk of `IN (?, …)`),
+/// which would only push the reused statements out of the cache.
+fn query_rows_uncached<T, P, F>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    map: F,
+) -> Result<Vec<T>, DBError>
+where
+    P: rusqlite::Params,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = conn.prepare(sql).map_err(DBError::sqlite)?;
+    let rows = stmt.query_map(params, map).map_err(DBError::sqlite)?;
+    rows.collect::<Result<_, _>>().map_err(DBError::sqlite)
+}
+
+/// The note rows of a search query. The query builder numbers every value it
+/// pushes (`?N`), but a filter can push one that its SQL does not use (the
+/// end of a partial date under `<` or `>=`). So, as before the Index pool,
+/// value `N` binds to `?N` and values past the last placeholder are ignored,
+/// where a plain rusqlite bind would refuse the count.
+fn query_search_rows(
+    conn: &Connection,
+    sql: &str,
+    params: &[String],
+) -> Result<Vec<(NoteEntryData, NoteContentData)>, DBError> {
+    let mut stmt = conn.prepare(sql).map_err(DBError::sqlite)?;
+    let placeholders = stmt.parameter_count();
+    for (i, value) in params.iter().take(placeholders).enumerate() {
+        stmt.raw_bind_parameter(i + 1, value)
+            .map_err(DBError::sqlite)?;
+    }
+    let mut rows = stmt.raw_query();
+    let mut notes = Vec::new();
+    while let Some(row) = rows.next().map_err(DBError::sqlite)? {
+        notes.push(row_to_note_entry(row).map_err(DBError::sqlite)?);
+    }
+    Ok(notes)
+}
+
+/// Runs one statement through the statement cache.
+fn execute_cached<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<(), DBError> {
+    conn.prepare_cached(sql)
+        .and_then(|mut stmt| stmt.execute(params))
+        .map_err(DBError::sqlite)?;
+    Ok(())
+}
+
+/// The note rows `sql` selects, mapped through [`row_to_note_entry`].
+fn query_notes<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Vec<(NoteEntryData, NoteContentData)>, DBError> {
+    query_rows(conn, sql, params, row_to_note_entry)
+}
 
 /// All columns after `path` for `SELECT … FROM notes` queries. Used to build
 /// qualified column lists without `.split_once` + `.unwrap()`.
@@ -226,6 +300,7 @@ const fn note_path_tables() -> [&'static str; NOTE_DATA_TABLES.len() + 1] {
     }
     tables
 }
+#[cfg(test)]
 pub(crate) const DB_FILE: &str = "kimun.sqlite";
 
 /// The diff a vault sync walk produces and `NoteIndex::apply` consumes in
@@ -250,13 +325,13 @@ pub struct IndexDiff {
 
 /// The searchable index of the vault — search, suggestions, backlinks, and
 /// the index's own lifecycle. The interface speaks in notes, queries, and
-/// note links; SQLite, sqlx, transactions, and schema versioning are
+/// note links; SQLite, rusqlite, the Index pool, transactions, and schema versioning are
 /// implementation and never cross it. Atomicity is carried by composite
 /// operations ([`apply`](Self::apply), [`rename_note`](Self::rename_note))
 /// rather than by exposing transactions.
 #[derive(Debug, Clone)]
 pub(crate) struct NoteIndex {
-    pool: SqlitePool,
+    pool: IndexPool,
     /// `true` while the index is valid but possibly *empty*: set when
     /// [`open`](Self::open) recreated a missing/outdated/invalid schema
     /// (self-heal) or when [`recreate`](Self::recreate) dropped the
@@ -300,22 +375,14 @@ impl NoteIndex {
         if let Some(parent) = index_file.path().parent() {
             crate::system::ensure_dir(&parent).map_err(|e| DBError::Other(e.to_string()))?;
         }
-        // The path is handed to sqlx as a path, never spliced into a
+        // The path is handed to SQLite as a path, never spliced into a
         // `sqlite:{}?mode=rwc` URL. A formatted URL has to survive URL parsing,
         // so the first `?` in it starts the query string — and on Windows every
         // canonicalized path opens with the verbatim prefix `\\?\`, which made
         // the rest of the path parse as a bogus query parameter and failed
         // every open. `?` and `#` in a vault's own directory name would do the
-        // same on any platform. `create_if_missing` is what `mode=rwc` meant.
-        let options = SqliteConnectOptions::new()
-            .filename(&db_path)
-            .create_if_missing(true);
-
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
-            .acquire_timeout(Duration::from_secs(30))
-            .connect_with(options)
-            .await?;
+        // same on any platform. The pool's writer creates a missing file.
+        let pool = pool::run_blocking(move || IndexPool::open(&db_path)).await?;
 
         // Only a *readable* schema that is missing or stale heals (the
         // "no such table" case is mapped to `Ok(false)` inside the probe).
@@ -352,11 +419,16 @@ impl NoteIndex {
     /// The schema version stored in the index file.
     #[cfg(test)]
     pub(crate) async fn stored_version(&self) -> Result<String, DBError> {
-        Ok(
-            sqlx::query_scalar("SELECT value FROM appData WHERE name = 'version'")
-                .fetch_one(&self.pool)
-                .await?,
-        )
+        self.pool
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT value FROM appData WHERE name = 'version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(DBError::sqlite)
+            })
+            .await
     }
 
     /// Records that a vault sync pass completed: the index now mirrors the
@@ -369,20 +441,31 @@ impl NoteIndex {
     /// version that is newer than [`VERSION`] is an error, not a mismatch to
     /// heal: the index belongs to a newer app and must be left alone.
     async fn schema_is_current(
-        pool: &SqlitePool,
+        pool: &IndexPool,
         implicit: &ImplicitProps,
     ) -> Result<bool, DBError> {
-        let version: Option<String> =
-            sqlx::query_scalar("SELECT value FROM appData WHERE name = 'version'")
-                .fetch_optional(pool)
-                .await
-                .or_else(|e| {
-                    // No appData table at all — fresh or foreign file.
-                    if e.to_string().contains("no such table") {
-                        return Ok(None);
-                    }
-                    Err(e)
-                })?;
+        let fingerprint = implicit.fingerprint();
+        pool.read(move |conn| Self::schema_is_current_on(conn, &fingerprint))
+            .await
+    }
+
+    /// [`schema_is_current`](Self::schema_is_current) on one connection.
+    fn schema_is_current_on(conn: &Connection, fingerprint: &str) -> Result<bool, DBError> {
+        let version: Option<String> = conn
+            .query_row(
+                "SELECT value FROM appData WHERE name = 'version'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .or_else(|e| {
+                // No appData table at all — fresh or foreign file.
+                if e.to_string().contains("no such table") {
+                    return Ok(None);
+                }
+                Err(e)
+            })
+            .map_err(DBError::sqlite)?;
         match version {
             Some(v) => {
                 debug!("DB Version: {}, current DB Version: {}", v, VERSION);
@@ -395,12 +478,15 @@ impl NoteIndex {
                 if v != VERSION {
                     return Ok(false);
                 }
-                let stored: Option<String> = sqlx::query_scalar(
-                    "SELECT value FROM appData WHERE name = 'implicit_fingerprint'",
-                )
-                .fetch_optional(pool)
-                .await?;
-                Ok(stored.as_deref() == Some(implicit.fingerprint().as_str()))
+                let stored: Option<String> = conn
+                    .query_row(
+                        "SELECT value FROM appData WHERE name = 'implicit_fingerprint'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(DBError::sqlite)?;
+                Ok(stored.as_deref() == Some(fingerprint))
             }
             None => Ok(false),
         }
@@ -419,19 +505,21 @@ impl NoteIndex {
     /// Applies a sync diff — adds, modifications, deletions — in one atomic
     /// operation.
     pub(crate) async fn apply(&self, diff: IndexDiff) -> Result<(), DBError> {
-        let mut tx = self.pool.begin().await?;
-        delete_notes(&mut tx, &diff.to_delete).await?;
-        insert_notes(&mut tx, &diff.to_add, &self.implicit).await?;
-        update_notes(&mut tx, &diff.to_modify, &self.implicit).await?;
-        let cards: Vec<(&VaultPath, Option<&IndexedCard>)> = diff
-            .cards
-            .iter()
-            .filter(|(path, _)| !self.implicit.is_wiki_page(path))
-            .map(|(path, card)| (path, card.as_ref()))
-            .collect();
-        replace_cards(&mut tx, &cards).await?;
-        tx.commit().await?;
-        Ok(())
+        let implicit = self.implicit.clone();
+        self.pool
+            .write(move |tx| {
+                delete_notes(tx, &diff.to_delete)?;
+                insert_notes(tx, &diff.to_add, &implicit)?;
+                update_notes(tx, &diff.to_modify, &implicit)?;
+                let cards: Vec<(&VaultPath, Option<&IndexedCard>)> = diff
+                    .cards
+                    .iter()
+                    .filter(|(path, _)| !implicit.is_wiki_page(path))
+                    .map(|(path, card)| (path, card.as_ref()))
+                    .collect();
+                replace_cards(tx, &cards)
+            })
+            .await
     }
 
     /// Renames a note's index rows and updates the rewritten backlink
@@ -444,12 +532,15 @@ impl NoteIndex {
     ) -> Result<(), DBError> {
         let from = from.canonical();
         let to = to.canonical();
-        let mut tx = self.pool.begin().await?;
-        rename_note(&mut tx, &from, &to).await?;
-        rederive_implicit(&mut tx, &self.implicit, &from, &to).await?;
-        update_notes(&mut tx, rewritten, &self.implicit).await?;
-        tx.commit().await?;
-        Ok(())
+        let rewritten = rewritten.to_vec();
+        let implicit = self.implicit.clone();
+        self.pool
+            .write(move |tx| {
+                rename_note(tx, &from, &to)?;
+                rederive_implicit(tx, &implicit, &from, &to)?;
+                update_notes(tx, &rewritten, &implicit)
+            })
+            .await
     }
 
     pub(crate) async fn rename_directory(
@@ -459,23 +550,25 @@ impl NoteIndex {
     ) -> Result<(), DBError> {
         let from = from.canonical();
         let to = to.canonical();
-        let mut tx = self.pool.begin().await?;
-        rename_directory(&mut tx, &from, &to).await?;
-        for (path, _) in notes_under(&mut tx, &to).await? {
-            if let Some(old) = path.relocated(&to, &from) {
-                rederive_implicit(&mut tx, &self.implicit, &old, &path).await?;
-            }
-        }
-        tx.commit().await?;
-        Ok(())
+        let implicit = self.implicit.clone();
+        self.pool
+            .write(move |tx| {
+                rename_directory(tx, &from, &to)?;
+                for (path, _) in notes_under(tx, &to)? {
+                    if let Some(old) = path.relocated(&to, &from) {
+                        rederive_implicit(tx, &implicit, &old, &path)?;
+                    }
+                }
+                Ok(())
+            })
+            .await
     }
 
     pub(crate) async fn delete_notes(&self, paths: &[VaultPath]) -> Result<(), DBError> {
         let canonical: Vec<VaultPath> = paths.iter().map(|p| p.canonical()).collect();
-        let mut tx = self.pool.begin().await?;
-        delete_notes(&mut tx, &canonical).await?;
-        tx.commit().await?;
-        Ok(())
+        self.pool
+            .write(move |tx| delete_notes(tx, &canonical))
+            .await
     }
 
     pub(crate) async fn delete_directories(
@@ -483,10 +576,9 @@ impl NoteIndex {
         directories: &[VaultPath],
     ) -> Result<(), DBError> {
         let canonical: Vec<VaultPath> = directories.iter().map(|p| p.canonical()).collect();
-        let mut tx = self.pool.begin().await?;
-        delete_directories(&mut tx, &canonical).await?;
-        tx.commit().await?;
-        Ok(())
+        self.pool
+            .write(move |tx| delete_directories(tx, &canonical))
+            .await
     }
 
     /// Indexes one saved note and returns its computed content data (title
@@ -535,44 +627,54 @@ impl NoteIndex {
 
         debug!("QUERY: {}", query);
 
-        let mut sql_query = sqlx::query(&query);
-        for param in params {
-            sql_query = sql_query.bind(param);
-        }
-
-        let rows = sql_query.fetch_all(&self.pool).await?;
-        if rows.is_empty() {
+        let scoring = scoring_match_expression(&search_terms, synonyms);
+        let sort_keys: Vec<String> = order_by
+            .iter()
+            .filter_map(|ob| match ob {
+                OrderBy::Property { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        let found = self
+            .pool
+            .read(move |conn| {
+                let rows = query_search_rows(conn, &query, &params)?;
+                if rows.is_empty() {
+                    return Ok(None);
+                }
+                let scores = scoring.map(|expr| note_scores(conn, &expr)).transpose()?;
+                let mut prop_sort: HashMap<String, HashMap<String, PropertySortValue>> =
+                    HashMap::new();
+                for key in sort_keys {
+                    if let std::collections::hash_map::Entry::Vacant(slot) = prop_sort.entry(key) {
+                        let values = property_sort_keys(conn, slot.key())?;
+                        slot.insert(values);
+                    }
+                }
+                Ok(Some((rows, scores, prop_sort)))
+            })
+            .await?;
+        let Some((rows, scores, prop_sort)) = found else {
             return Ok(vec![]);
-        }
+        };
 
-        let scores = self.note_scores(&search_terms, synonyms).await?;
         let has_scores = scores.is_some();
         let scores = scores.unwrap_or_default();
         let mut result: Vec<ScoredNote> = rows
-            .iter()
-            .map(|row| {
-                let (entry, content) = row_to_note_entry(row)?;
+            .into_iter()
+            .map(|(entry, content)| {
                 let score = if has_scores {
                     scores.get(&entry.path.to_string()).copied()
                 } else {
                     None
                 };
-                Ok(ScoredNote {
+                ScoredNote {
                     entry,
                     content,
                     score,
-                })
-            })
-            .collect::<Result<_, DBError>>()?;
-
-        let mut prop_sort: HashMap<String, HashMap<String, PropertySortValue>> = HashMap::new();
-        for ob in &order_by {
-            if let OrderBy::Property { key, .. } = ob {
-                if !prop_sort.contains_key(key) {
-                    prop_sort.insert(key.clone(), property_sort_keys(&self.pool, key).await?);
                 }
-            }
-        }
+            })
+            .collect();
 
         result.sort_by(|a, b| {
             let (a_entry, a_content) = (&a.entry, &a.content);
@@ -629,50 +731,15 @@ impl NoteIndex {
         Ok(result)
     }
 
-    /// Best BM25 score per note for the free-text and `@` terms of a query,
-    /// or `None` when it has neither. Higher is better. The match expression
-    /// comes from the same builder as the result set. The two groups are
-    /// joined with `OR` here, because the result set intersects them per
-    /// note (they may match in different sections); a row-level `AND` would
-    /// leave such notes without a score.
-    async fn note_scores(
-        &self,
-        search_terms: &SearchTerms,
-        synonyms: &Synonyms,
-    ) -> Result<Option<HashMap<String, f64>>, DBError> {
-        let Some(expr) = scoring_match_expression(search_terms, synonyms) else {
-            return Ok(None);
-        };
-        let sql = format!(
-            "SELECT path, bm25(notesContent, {BM25_WEIGHTS}) FROM notesContent \
-             WHERE notesContent MATCH ?1"
-        );
-        let rows = sqlx::query(&sql).bind(expr).fetch_all(&self.pool).await?;
-        let mut scores = HashMap::with_capacity(rows.len());
-        for row in &rows {
-            let path: String = row.try_get(0)?;
-            let raw: f64 = row.try_get(1)?;
-            // bm25() is negative and lower-is-better, and the note keeps its
-            // best section. SQLite cannot take the aggregate in the same
-            // query as `bm25()`, so the best-of is done here.
-            let score = -raw;
-            scores
-                .entry(path)
-                .and_modify(|best: &mut f64| *best = best.max(score))
-                .or_insert(score);
-        }
-        Ok(Some(scores))
-    }
-
     pub(crate) async fn search_note_by_name<S: AsRef<str>>(
         &self,
         name: S,
     ) -> Result<Vec<(NoteEntryData, NoteContentData)>, DBError> {
         let name = name.as_ref().to_lowercase();
         let sql = format!("SELECT {} FROM notes where noteName = ?", NOTE_COLUMNS);
-        let rows = sqlx::query(&sql).bind(&name).fetch_all(&self.pool).await?;
-
-        rows.iter().map(row_to_note_entry).collect()
+        self.pool
+            .read(move |conn| query_notes(conn, &sql, [name]))
+            .await
     }
 
     pub(crate) async fn search_note_by_path(
@@ -682,13 +749,10 @@ impl NoteIndex {
         let path = path.canonical();
         let sql = format!("SELECT {} FROM notes where path = ?", NOTE_COLUMNS);
         let path_string = path.to_string();
-        let rows = sqlx::query(&sql)
-            .bind(&path_string)
-            .fetch_all(&self.pool)
-            .await?;
-
         // Should always return one or zero
-        rows.iter().map(row_to_note_entry).collect()
+        self.pool
+            .read(move |conn| query_notes(conn, &sql, [path_string]))
+            .await
     }
 
     pub(crate) async fn get_notes(
@@ -711,12 +775,9 @@ impl NoteIndex {
             ("basePath = ?".to_string(), path.to_string())
         };
         let sql = format!("SELECT {} FROM notes where {}", NOTE_COLUMNS, where_clause);
-        let rows = sqlx::query(&sql)
-            .bind(bind_value)
-            .fetch_all(&self.pool)
-            .await?;
-
-        rows.iter().map(row_to_note_entry).collect()
+        self.pool
+            .read(move |conn| query_notes(conn, &sql, [bind_value]))
+            .await
     }
 
     /// Note counts grouped by containing directory (`basePath`), for every
@@ -728,24 +789,27 @@ impl NoteIndex {
         parent: &VaultPath,
     ) -> Result<Vec<(String, i64)>, DBError> {
         let parent = parent.canonical();
-        let rows = sqlx::query(
-            "SELECT basePath, COUNT(*) FROM notes \
-             WHERE path LIKE (? || '%') ESCAPE '\\' GROUP BY basePath",
-        )
-        .bind(escape_like_pattern(&dir_prefix(&parent)))
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
-            .collect()
+        let pattern = escape_like_pattern(&dir_prefix(&parent));
+        self.pool
+            .read(move |conn| {
+                query_rows(
+                    conn,
+                    "SELECT basePath, COUNT(*) FROM notes \
+                     WHERE path LIKE (? || '%') ESCAPE '\\' GROUP BY basePath",
+                    [pattern],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
     }
 
     pub(crate) async fn get_all_notes(
         &self,
     ) -> Result<Vec<(NoteEntryData, NoteContentData)>, DBError> {
         let query = format!("SELECT DISTINCT {} FROM notes", NOTE_COLUMNS);
-        let rows = sqlx::query(&query).fetch_all(&self.pool).await?;
-        rows.iter().map(row_to_note_entry).collect()
+        self.pool
+            .read(move |conn| query_notes(conn, &query, []))
+            .await
     }
 
     /// Backlinks of a *specific* note: notes with a link that points at it
@@ -769,13 +833,10 @@ impl NoteIndex {
             cols = qualify_columns("n", NOTE_COLUMNS),
             points_at = link_points_at_sql("l", "?2"),
         );
-        let rows = sqlx::query(&sql)
-            .bind(path.get_name())
-            .bind(path.to_string())
-            .fetch_all(&self.pool)
-            .await?;
-
-        rows.iter().map(row_to_note_entry).collect()
+        let bound = [path.get_name(), path.to_string()];
+        self.pool
+            .read(move |conn| query_notes(conn, &sql, bound))
+            .await
     }
 
     /// The card row of a note: its text and keywords.
@@ -784,13 +845,18 @@ impl NoteIndex {
         &self,
         path: &VaultPath,
     ) -> Result<Option<(String, String)>, DBError> {
-        Ok(
-            sqlx::query_as("SELECT text, keywords FROM notesContent WHERE path = ? AND kind = ?")
-                .bind(path.canonical().to_string())
-                .bind(RowKind::Card.as_str())
-                .fetch_optional(&self.pool)
-                .await?,
-        )
+        let path = path.canonical().to_string();
+        self.pool
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT text, keywords FROM notesContent WHERE path = ? AND kind = ?",
+                    params![path, RowKind::Card.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(DBError::sqlite)
+            })
+            .await
     }
 
     /// Whether the note at `path` is a wiki page, whose card is its
@@ -812,10 +878,11 @@ impl NoteIndex {
         path: &VaultPath,
         card: Option<&IndexedCard>,
     ) -> Result<(), DBError> {
-        let mut tx = self.pool.begin().await?;
-        replace_cards(&mut tx, &[(path, card)]).await?;
-        tx.commit().await?;
-        Ok(())
+        let path = path.clone();
+        let card = card.cloned();
+        self.pool
+            .write(move |tx| replace_cards(tx, &[(&path, card.as_ref())]))
+            .await
     }
 
     /// The card file hash stored for each note under `path` that has a card
@@ -837,9 +904,13 @@ impl NoteIndex {
         let sql = format!(
             "SELECT path, card_hash FROM notes WHERE card_hash IS NOT NULL AND {where_clause}"
         );
-        let rows: Vec<(String, String)> = sqlx::query_as(&sql)
-            .bind(bind_value)
-            .fetch_all(&self.pool)
+        let rows: Vec<(String, String)> = self
+            .pool
+            .read(move |conn| {
+                query_rows(conn, &sql, [bind_value], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+            })
             .await?;
         Ok(rows
             .into_iter()
@@ -885,16 +956,16 @@ impl NoteIndex {
             )
         };
 
-        let rows = sqlx::query(&sql)
-            .bind(bind_value)
-            .fetch_all(&self.pool)
+        let rows: Vec<(String, String, String)> = self
+            .pool
+            .read(move |conn| {
+                query_rows(conn, &sql, [bind_value], |row| {
+                    Ok((row.get("path")?, row.get("breadcrumb")?, row.get("text")?))
+                })
+            })
             .await?;
 
-        for row in rows {
-            let path: String = row.try_get("path")?;
-            let breadcrumb: String = row.try_get("breadcrumb")?;
-            let text: String = row.try_get("text")?;
-
+        for (path, breadcrumb, text) in rows {
             let path = VaultPath::new(path);
             let chunk = ContentChunk { breadcrumb, text };
             result.entry(path).or_insert_with(Vec::new).push(chunk);
@@ -904,60 +975,90 @@ impl NoteIndex {
     }
 
     pub(crate) async fn list_labels(&self) -> Result<Vec<String>, DBError> {
-        let rows: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT name FROM labels")
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows.into_iter().map(|(n,)| n).collect())
+        self.pool
+            .read(|conn| {
+                query_rows(conn, "SELECT DISTINCT name FROM labels", [], |row| {
+                    row.get(0)
+                })
+            })
+            .await
     }
 
     pub(crate) async fn label_counts(&self) -> Result<Vec<(String, i64)>, DBError> {
-        let rows: Vec<(String, i64)> =
-            sqlx::query_as("SELECT name, COUNT(*) as cnt FROM labels GROUP BY name ORDER BY name")
-                .fetch_all(&self.pool)
-                .await?;
-        Ok(rows)
+        self.pool
+            .read(|conn| {
+                query_rows(
+                    conn,
+                    "SELECT name, COUNT(*) as cnt FROM labels GROUP BY name ORDER BY name",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
     }
 
     pub(crate) async fn notes_with_label(&self, name: &str) -> Result<Vec<VaultPath>, DBError> {
         let normalized = name.to_lowercase();
-        let rows: Vec<(String,)> = sqlx::query_as("SELECT path FROM labels WHERE name = ?")
-            .bind(&normalized)
-            .fetch_all(&self.pool)
+        let rows: Vec<String> = self
+            .pool
+            .read(move |conn| {
+                query_rows(
+                    conn,
+                    "SELECT path FROM labels WHERE name = ?",
+                    [normalized],
+                    |row| row.get(0),
+                )
+            })
             .await?;
-        Ok(rows.into_iter().map(|(p,)| VaultPath::new(p)).collect())
+        Ok(rows.into_iter().map(VaultPath::new).collect())
     }
 
     /// The labels of one note — inline `#hashtags` and frontmatter `tags:`
     /// together — sorted and distinct.
     pub(crate) async fn labels_of(&self, path: &VaultPath) -> Result<Vec<String>, DBError> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT DISTINCT name FROM labels WHERE path = ? ORDER BY name")
-                .bind(path.canonical().to_string())
-                .fetch_all(&self.pool)
-                .await?;
-        Ok(rows.into_iter().map(|(n,)| n).collect())
+        let path = path.canonical().to_string();
+        self.pool
+            .read(move |conn| {
+                query_rows(
+                    conn,
+                    "SELECT DISTINCT name FROM labels WHERE path = ? ORDER BY name",
+                    [path],
+                    |row| row.get(0),
+                )
+            })
+            .await
     }
 
     /// The link rows of one note, `(destination, dest_name, form)`, sorted.
     #[cfg(test)]
     pub(crate) async fn links_of(&self, path: &VaultPath) -> Vec<(String, String, String)> {
-        sqlx::query_as(
-            "SELECT destination, dest_name, form FROM links WHERE source = ? \
-             ORDER BY destination, dest_name, form",
-        )
-        .bind(path.canonical().to_string())
-        .fetch_all(&self.pool)
-        .await
-        .unwrap()
+        let path = path.canonical().to_string();
+        self.pool
+            .read(move |conn| {
+                query_rows(
+                    conn,
+                    "SELECT destination, dest_name, form FROM links WHERE source = ? \
+                     ORDER BY destination, dest_name, form",
+                    [path],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+            })
+            .await
+            .unwrap()
     }
 
     /// Every distinct property key in the vault, in search form, sorted.
     pub(crate) async fn property_keys(&self) -> Result<Vec<String>, DBError> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as("SELECT DISTINCT key FROM property_keys ORDER BY key")
-                .fetch_all(&self.pool)
-                .await?;
-        Ok(rows.into_iter().map(|(k,)| k).collect())
+        self.pool
+            .read(|conn| {
+                query_rows(
+                    conn,
+                    "SELECT DISTINCT key FROM property_keys ORDER BY key",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .await
     }
 
     /// Each note's sort value for `key` (already in search form), by path.
@@ -966,7 +1067,10 @@ impl NoteIndex {
         &self,
         key: &str,
     ) -> Result<HashMap<VaultPath, PropertySortValue>, DBError> {
-        Ok(property_sort_keys(&self.pool, key)
+        let key = key.to_string();
+        Ok(self
+            .pool
+            .read(move |conn| property_sort_keys(conn, &key))
             .await?
             .into_iter()
             .map(|(path, value)| (VaultPath::new(&path), value))
@@ -983,15 +1087,20 @@ impl NoteIndex {
     ) -> Result<Option<PropertyKind>, DBError> {
         // One `property_keys` row per note and key: a count of rows is a count
         // of notes, empty lists included.
-        let rows: Vec<(String, i64)> = sqlx::query_as(
-            "SELECT value_type, COUNT(*) AS notes FROM property_keys \
-             WHERE key = ? AND path <> ? AND value_type IS NOT NULL \
-             GROUP BY value_type ORDER BY notes DESC LIMIT 2",
-        )
-        .bind(key)
-        .bind(except.canonical().to_string())
-        .fetch_all(&self.pool)
-        .await?;
+        let bound = [key.to_string(), except.canonical().to_string()];
+        let rows: Vec<(String, i64)> = self
+            .pool
+            .read(move |conn| {
+                query_rows(
+                    conn,
+                    "SELECT value_type, COUNT(*) AS notes FROM property_keys \
+                     WHERE key = ? AND path <> ? AND value_type IS NOT NULL \
+                     GROUP BY value_type ORDER BY notes DESC LIMIT 2",
+                    bound,
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await?;
         Ok(match rows.as_slice() {
             [(kind, _)] => kind.parse().ok(),
             [(kind, top), (_, second)] if top > second => kind.parse().ok(),
@@ -1025,14 +1134,15 @@ impl NoteIndex {
                    WHERE LOWER(noteName) LIKE ?1 ESCAPE '\\' \
                    ORDER BY noteName ASC, path ASC \
                    LIMIT ?2";
-        let rows: Vec<(String,)> = sqlx::query_as(sql)
-            .bind(&pattern)
-            .bind(limit as i64)
-            .fetch_all(&self.pool)
+        let rows: Vec<String> = self
+            .pool
+            .read(move |conn| {
+                query_rows(conn, sql, params![pattern, limit as i64], |row| row.get(0))
+            })
             .await?;
         Ok(rows
             .into_iter()
-            .map(|(path,)| {
+            .map(|path| {
                 let vault_path = VaultPath::new(path);
                 let name = vault_path.get_clean_name();
                 NoteSuggestion {
@@ -1062,10 +1172,13 @@ impl NoteIndex {
                    GROUP BY name \
                    ORDER BY cnt DESC, name ASC \
                    LIMIT ?2";
-        let rows: Vec<(String, i64)> = sqlx::query_as(sql)
-            .bind(&pattern)
-            .bind(limit as i64)
-            .fetch_all(&self.pool)
+        let rows: Vec<(String, i64)> = self
+            .pool
+            .read(move |conn| {
+                query_rows(conn, sql, params![pattern, limit as i64], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+            })
             .await?;
         Ok(rows
             .into_iter()
@@ -1077,14 +1190,42 @@ impl NoteIndex {
     }
 }
 
+/// Best BM25 score per note for `expr`, the scoring match expression of a
+/// query's free-text and `@` terms. Higher is better. The match expression
+/// comes from the same builder as the result set. The two groups are joined
+/// with `OR` there, because the result set intersects them per note (they may
+/// match in different sections); a row-level `AND` would leave such notes
+/// without a score.
+fn note_scores(conn: &Connection, expr: &str) -> Result<HashMap<String, f64>, DBError> {
+    let sql = format!(
+        "SELECT path, bm25(notesContent, {BM25_WEIGHTS}) FROM notesContent \
+         WHERE notesContent MATCH ?1"
+    );
+    let rows: Vec<(String, f64)> =
+        query_rows(conn, &sql, [expr], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let mut scores = HashMap::with_capacity(rows.len());
+    for (path, raw) in rows {
+        // bm25() is negative and lower-is-better, and the note keeps its
+        // best section. SQLite cannot take the aggregate in the same
+        // query as `bm25()`, so the best-of is done here.
+        let score = -raw;
+        scores
+            .entry(path)
+            .and_modify(|best: &mut f64| *best = best.max(score))
+            .or_insert(score);
+    }
+    Ok(scores)
+}
+
 impl NoteIndex {
     /// Closes the pool, releasing the index file's handles now rather than
     /// whenever the last clone happens to drop.
     ///
-    /// Dropping a pool schedules the close; it does not perform it, so the file
-    /// can still be open afterwards. On Windows that is the difference between
-    /// being able to rename or delete the index file and getting "The process
-    /// cannot access the file because it is being used by another process".
+    /// [`IndexPool::close`] waits for every borrowed connection and closes all
+    /// of them before it returns, so the file is free afterwards. On Windows
+    /// that is the difference between being able to rename or delete the index
+    /// file and getting "The process cannot access the file because it is
+    /// being used by another process".
     pub(crate) async fn close(&self) {
         self.pool.close().await;
     }
@@ -1096,79 +1237,73 @@ impl NoteIndex {
     /// self-heal on open, query plans — which assert facts the interface
     /// cannot observe. Behaviour tests never use it: they apply an
     /// [`IndexDiff`] and query (CONTEXT.md, NoteIndex; ADR-0008 as amended).
-    fn pool(&self) -> &SqlitePool {
+    fn pool(&self) -> &IndexPool {
         &self.pool
     }
 }
 
 /// Deletes all tables and recreates them
-async fn init_db(pool: &SqlitePool, implicit: &ImplicitProps) -> Result<(), DBError> {
+async fn init_db(pool: &IndexPool, implicit: &ImplicitProps) -> Result<(), DBError> {
     debug!("Deleting DB");
-    delete_db(pool).await?;
+    pool.write(drop_tables).await?;
+    // `VACUUM` cannot run inside a transaction, so it gets the writer on its
+    // own, between the drop and the create, as before the Index pool.
+    pool.vacuum().await?;
     debug!("Creating Tables");
-    create_tables(pool, implicit).await
+    let fingerprint = implicit.fingerprint();
+    pool.write(move |tx| create_tables(tx, &fingerprint)).await
 }
 
-async fn delete_db(pool: &SqlitePool) -> Result<(), DBError> {
-    let rows = sqlx::query("SELECT name FROM sqlite_schema WHERE type = 'table'")
-        .fetch_all(pool)
-        .await?;
-
-    let mut tables = vec![];
-    for row in rows {
-        let table_name: String = row.try_get("name")?;
-        tables.push(table_name);
-    }
+fn drop_tables(tx: &Transaction<'_>) -> Result<(), DBError> {
+    let tables: Vec<String> = query_rows(
+        tx,
+        "SELECT name FROM sqlite_schema WHERE type = 'table'",
+        [],
+        |row| row.get("name"),
+    )?;
 
     for table in tables {
         // Can't use params for tables or columns, so we use format!
         let drop_query = format!("DROP TABLE '{}'", table);
-        match sqlx::query(&drop_query).execute(pool).await {
+        match tx.execute(&drop_query, []) {
             Ok(_) => {}
             Err(e) => {
                 if table.contains("_") {
                     // Some virtual tables are automatically deleted
                     debug!("Error for table {}: {}", table, e);
                 } else {
-                    return Err(DBError::DBError(e));
+                    return Err(DBError::sqlite(e));
                 }
             }
         }
     }
-
-    sqlx::query("VACUUM").execute(pool).await?;
     Ok(())
 }
 
-async fn create_tables(pool: &SqlitePool, implicit: &ImplicitProps) -> Result<(), DBError> {
-    let mut tx = pool.begin().await?;
+fn create_tables(tx: &Transaction<'_>, fingerprint: &str) -> Result<(), DBError> {
+    let run = |sql: &str| tx.execute(sql, []).map_err(DBError::sqlite);
 
-    sqlx::query(
-        "CREATE TABLE appData (
+    run("CREATE TABLE appData (
             name TEXT PRIMARY KEY,
             value TEXT
-        )",
-    )
-    .execute(&mut *tx)
-    .await?;
+        )")?;
 
-    sqlx::query("INSERT INTO appData (name, value) VALUES (?, ?)")
-        .bind("version")
-        .bind(VERSION)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO appData (name, value) VALUES (?, ?)")
-        .bind("implicit_fingerprint")
-        .bind(implicit.fingerprint())
-        .execute(&mut *tx)
-        .await?;
+    tx.execute(
+        "INSERT INTO appData (name, value) VALUES (?, ?)",
+        params!["version", VERSION],
+    )
+    .map_err(DBError::sqlite)?;
+    tx.execute(
+        "INSERT INTO appData (name, value) VALUES (?, ?)",
+        params!["implicit_fingerprint", fingerprint],
+    )
+    .map_err(DBError::sqlite)?;
 
     // Storing hash as a string, as SQLite doesn't like
     // unsigned 64bit integers, alternatively we could
     // have used signed numbers by subtracting the half
     // of the max value
-    sqlx::query(
-        "CREATE TABLE notes (
+    run("CREATE TABLE notes (
             path TEXT PRIMARY KEY,
             title TEXT,
             hash TEXT,
@@ -1178,82 +1313,50 @@ async fn create_tables(pool: &SqlitePool, implicit: &ImplicitProps) -> Result<()
             noteName TEXT,
             card_hash TEXT,
             card_terms TEXT
-        )",
-    )
-    .execute(&mut *tx)
-    .await?;
+        )")?;
 
-    sqlx::query(
-        "CREATE TABLE links (
+    run("CREATE TABLE links (
             source TEXT,
             destination TEXT,
             dest_name TEXT,
             form TEXT NOT NULL
-        )",
-    )
-    .execute(&mut *tx)
-    .await?;
+        )")?;
 
-    sqlx::query(
-        "CREATE INDEX backlinks
-            ON links(destination)",
-    )
-    .execute(&mut *tx)
-    .await?;
+    run("CREATE INDEX backlinks
+            ON links(destination)")?;
 
     // Backs the `<`/`lk:` backlink filter's name-anywhere match (folder-independent
     // bare filename), so it never has to scan with a leading-`%` LIKE.
-    sqlx::query(
-        "CREATE INDEX links_by_dest_name
-            ON links(dest_name)",
-    )
-    .execute(&mut *tx)
-    .await?;
+    run("CREATE INDEX links_by_dest_name
+            ON links(dest_name)")?;
 
     // Backs the `>`/`fwd:` forward-link filter, which filters/joins on
     // `links.source`, so it never has to full-scan the links table.
-    sqlx::query(
-        "CREATE INDEX links_by_source
-            ON links(source)",
-    )
-    .execute(&mut *tx)
-    .await?;
+    run("CREATE INDEX links_by_source
+            ON links(source)")?;
 
     // Backs bare-name source resolution (the `>`/`fwd:` filter joins links
     // back to `notes.noteName`), so the join is index-served instead of a
     // full scan.
-    sqlx::query(
-        "CREATE INDEX notes_by_name
-            ON notes(noteName)",
-    )
-    .execute(&mut *tx)
-    .await?;
+    run("CREATE INDEX notes_by_name
+            ON notes(noteName)")?;
 
-    sqlx::query(NOTES_CONTENT_SCHEMA).execute(&mut *tx).await?;
+    run(NOTES_CONTENT_SCHEMA)?;
 
-    sqlx::query(
-        "CREATE TABLE labels (
+    run("CREATE TABLE labels (
             name TEXT NOT NULL,
             path TEXT NOT NULL,
             PRIMARY KEY (name, path)
-        )",
-    )
-    .execute(&mut *tx)
-    .await?;
+        )")?;
 
-    sqlx::query(
-        "CREATE INDEX labels_by_path
-            ON labels(path)",
-    )
-    .execute(&mut *tx)
-    .await?;
+    run("CREATE INDEX labels_by_path
+            ON labels(path)")?;
 
     // Typed frontmatter properties: one row per scalar (list_index 0) or per
     // list item (0..N). `value_text` is the canonical text in `search_form` used for
     // equality and text comparison; `value_num` holds a number's value and a
     // date's or date-time's instant (seconds since 1970, UTC). The PK serves per-note lookups.
-    sqlx::query(
-        "CREATE TABLE properties (
+    run("CREATE TABLE properties (
             path TEXT NOT NULL,
             key TEXT NOT NULL,
             list_index INTEGER NOT NULL DEFAULT 0,
@@ -1261,38 +1364,23 @@ async fn create_tables(pool: &SqlitePool, implicit: &ImplicitProps) -> Result<()
             value_text TEXT NOT NULL,
             value_num REAL,
             PRIMARY KEY (path, key, list_index)
-        )",
-    )
-    .execute(&mut *tx)
-    .await?;
+        )")?;
 
     // Back `prop:key<op>value` scans across notes.
-    sqlx::query("CREATE INDEX properties_by_key_text ON properties(key, value_text)")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("CREATE INDEX properties_by_key_num ON properties(key, value_num)")
-        .execute(&mut *tx)
-        .await?;
+    run("CREATE INDEX properties_by_key_text ON properties(key, value_text)")?;
+    run("CREATE INDEX properties_by_key_num ON properties(key, value_num)")?;
 
     // Every frontmatter key a note has, whether or not its value is usable
     // (YAML `key:`, an empty list, a non-finite number): backs `%key`, and
     // through `value_type` (NULL when there is no value; `list` for an empty
     // list) the vault-wide type of a key.
-    sqlx::query(
-        "CREATE TABLE property_keys (
+    run("CREATE TABLE property_keys (
             path TEXT NOT NULL,
             key TEXT NOT NULL,
             value_type TEXT,
             PRIMARY KEY (path, key)
-        )",
-    )
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("CREATE INDEX property_keys_by_key ON property_keys(key)")
-        .execute(&mut *tx)
-        .await?;
-
-    tx.commit().await?;
+        )")?;
+    run("CREATE INDEX property_keys_by_key ON property_keys(key)")?;
 
     Ok(())
 }
@@ -1624,8 +1712,8 @@ pub struct TagSuggestion {
     pub usage_count: u32,
 }
 
-async fn insert_notes(
-    tx: &mut Transaction<'_, Sqlite>,
+fn insert_notes(
+    tx: &Transaction<'_>,
     notes: &[(NoteEntryData, String)],
     implicit: &ImplicitProps,
 ) -> Result<(), DBError> {
@@ -1633,11 +1721,11 @@ async fn insert_notes(
         return Ok(());
     }
     debug!("Inserting {} notes", notes.len());
-    upsert_notes_batched(tx, notes, implicit).await
+    upsert_notes_batched(tx, notes, implicit)
 }
 
-async fn update_notes(
-    tx: &mut Transaction<'_, Sqlite>,
+fn update_notes(
+    tx: &Transaction<'_>,
     notes: &[(NoteEntryData, String)],
     implicit: &ImplicitProps,
 ) -> Result<(), DBError> {
@@ -1645,27 +1733,24 @@ async fn update_notes(
         return Ok(());
     }
     debug!("Updating {} notes", notes.len());
-    upsert_notes_batched(tx, notes, implicit).await
+    upsert_notes_batched(tx, notes, implicit)
 }
 
-async fn delete_notes(
-    tx: &mut Transaction<'_, Sqlite>,
-    paths: &[VaultPath],
-) -> Result<(), DBError> {
+fn delete_notes(tx: &Transaction<'_>, paths: &[VaultPath]) -> Result<(), DBError> {
     if paths.is_empty() {
         return Ok(());
     }
     let path_strings: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
-    bulk_delete_in(tx, "notes", &["path"], &path_strings).await?;
-    bulk_delete_in(tx, "links", &["source", "destination"], &path_strings).await?;
+    bulk_delete_in(tx, "notes", &["path"], &path_strings)?;
+    bulk_delete_in(tx, "links", &["source", "destination"], &path_strings)?;
     for table in NOTE_PATH_TABLES {
-        bulk_delete_in(tx, table, &["path"], &path_strings).await?;
+        bulk_delete_in(tx, table, &["path"], &path_strings)?;
     }
     Ok(())
 }
 
 async fn save_note(
-    pool: &SqlitePool,
+    pool: &IndexPool,
     entry_data: &NoteEntryData,
     note_details: &NoteDetails,
     implicit: &ImplicitProps,
@@ -1684,9 +1769,7 @@ async fn save_note(
     implicit.add_to(&entry_data.path, &mut properties);
     batch.push(entry_data, data.clone(), chunks, links, properties, card);
 
-    let mut tx = pool.begin().await?;
-    batch.flush(&mut tx).await?;
-    tx.commit().await?;
+    pool.write(move |tx| batch.flush(tx)).await?;
     Ok(data)
 }
 
@@ -1830,8 +1913,8 @@ struct PropertyKeyRow {
 /// `path_idx` into a shared `paths` table to avoid per-row clones. Inserts
 /// chunk via `bulk_insert` so binds-per-statement stay under
 /// `SQLITE_PARAM_BUDGET`.
-async fn upsert_notes_batched(
-    tx: &mut Transaction<'_, Sqlite>,
+fn upsert_notes_batched(
+    tx: &Transaction<'_>,
     notes: &[(NoteEntryData, String)],
     implicit: &ImplicitProps,
 ) -> Result<(), DBError> {
@@ -1849,7 +1932,7 @@ async fn upsert_notes_batched(
         implicit.add_to(&entry_data.path, &mut properties);
         batch.push(entry_data, data, chunks, links, properties, card);
     }
-    batch.flush(tx).await
+    batch.flush(tx)
 }
 
 /// Accumulates the per-note row sets for a multi-note write. `paths` holds
@@ -1973,37 +2056,35 @@ impl NoteBatch {
         }
     }
 
-    async fn flush(mut self, tx: &mut Transaction<'_, Sqlite>) -> Result<(), DBError> {
-        bulk_upsert_note_rows(tx, &self.notes, &self.paths).await?;
-        self.fill_kept_card_terms(tx).await?;
-        bulk_delete_in(tx, "links", &["source"], &self.paths).await?;
+    fn flush(mut self, tx: &Transaction<'_>) -> Result<(), DBError> {
+        bulk_upsert_note_rows(tx, &self.notes, &self.paths)?;
+        self.fill_kept_card_terms(tx)?;
+        bulk_delete_in(tx, "links", &["source"], &self.paths)?;
         // A note's card row is not part of its text: only the section rows
         // go, and the card row only when this write replaces it.
-        bulk_delete_content(tx, RowKind::Section, &self.paths).await?;
-        bulk_delete_content(tx, RowKind::Card, &self.replaced_cards).await?;
+        bulk_delete_content(tx, RowKind::Section, &self.paths)?;
+        bulk_delete_content(tx, RowKind::Card, &self.replaced_cards)?;
         for table in NOTE_DATA_TABLES {
-            bulk_delete_in(tx, table, &["path"], &self.paths).await?;
+            bulk_delete_in(tx, table, &["path"], &self.paths)?;
         }
-        bulk_insert(tx, &self.chunks, &self.paths).await?;
-        bulk_insert(tx, &self.links, &self.paths).await?;
-        bulk_insert(tx, &self.labels, &self.paths).await?;
-        bulk_insert(tx, &self.properties, &self.paths).await?;
-        bulk_insert(tx, &self.property_keys, &self.paths).await?;
+        bulk_insert(tx, &self.chunks, &self.paths)?;
+        bulk_insert(tx, &self.links, &self.paths)?;
+        bulk_insert(tx, &self.labels, &self.paths)?;
+        bulk_insert(tx, &self.properties, &self.paths)?;
+        bulk_insert(tx, &self.property_keys, &self.paths)?;
         Ok(())
     }
 }
 
-async fn bulk_upsert_note_rows(
-    tx: &mut Transaction<'_, Sqlite>,
+fn bulk_upsert_note_rows(
+    tx: &Transaction<'_>,
     rows: &[NoteRow],
     paths: &[String],
 ) -> Result<(), DBError> {
-    bulk_insert(tx, rows, paths).await.map_err(|e| match e {
-        DBError::DBError(inner) => {
+    bulk_insert(tx, rows, paths).inspect_err(|e| {
+        if let DBError::Sqlite(inner) = e {
             error!("Error upserting {} notes: {}", rows.len(), inner);
-            DBError::DBError(inner)
         }
-        other => other,
     })
 }
 
@@ -2021,8 +2102,8 @@ fn placeholders(rows: usize, cols: usize) -> String {
 /// `table` and `columns` are interpolated into the SQL — never accept
 /// untrusted input here. The `&'static str` bound prevents passing
 /// caller-derived strings.
-async fn bulk_delete_in(
-    tx: &mut Transaction<'_, Sqlite>,
+fn bulk_delete_in(
+    tx: &Transaction<'_>,
     table: &'static str,
     columns: &[&'static str],
     values: &[String],
@@ -2039,19 +2120,16 @@ async fn bulk_delete_in(
             .collect::<Vec<_>>()
             .join(" OR ");
         let sql = format!("DELETE FROM {} WHERE {}", table, where_clause);
-        let mut q = sqlx::query(&sql);
-        for _ in columns {
-            for v in chunk {
-                q = q.bind(v);
-            }
-        }
-        q.execute(&mut **tx).await?;
+        let values = columns.iter().flat_map(|_| chunk);
+        tx.execute(&sql, params_from_iter(values))
+            .map_err(DBError::sqlite)?;
     }
     Ok(())
 }
 
 /// Trait for rows that can be batch-inserted via `bulk_insert`. Each impl
-/// provides the SQL framing constants and a per-row `bind_to` method.
+/// provides the SQL framing constants and a per-row `bind_to` method that
+/// pushes its `COLS` values, in placeholder order.
 trait BulkInsertRow {
     /// Statement prefix ending in `VALUES `.
     const HEADER: &'static str;
@@ -2060,11 +2138,7 @@ trait BulkInsertRow {
     /// Number of `?` placeholders per row.
     const COLS: usize;
 
-    fn bind_to<'q>(
-        &'q self,
-        q: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-        paths: &'q [String],
-    ) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>;
+    fn bind_to<'a>(&'a self, paths: &'a [String], values: &mut Vec<&'a dyn ToSql>);
 }
 
 impl BulkInsertRow for NoteRow {
@@ -2077,18 +2151,16 @@ impl BulkInsertRow for NoteRow {
                                    hash = excluded.hash";
     const COLS: usize = 7;
 
-    fn bind_to<'q>(
-        &'q self,
-        q: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-        paths: &'q [String],
-    ) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
-        q.bind(&paths[self.path_idx])
-            .bind(&self.title)
-            .bind(self.size)
-            .bind(self.modified)
-            .bind(&self.hash)
-            .bind(&self.base_path)
-            .bind(&self.name)
+    fn bind_to<'a>(&'a self, paths: &'a [String], values: &mut Vec<&'a dyn ToSql>) {
+        values.extend([
+            &paths[self.path_idx] as &dyn ToSql,
+            &self.title,
+            &self.size,
+            &self.modified,
+            &self.hash,
+            &self.base_path,
+            &self.name,
+        ]);
     }
 }
 
@@ -2098,17 +2170,15 @@ impl BulkInsertRow for ChunkRow {
     const FOOTER: &'static str = "";
     const COLS: usize = 6;
 
-    fn bind_to<'q>(
-        &'q self,
-        q: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-        paths: &'q [String],
-    ) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
-        q.bind(&paths[self.path_idx])
-            .bind(&self.breadcrumb)
-            .bind(&self.text)
-            .bind(&self.stemmed)
-            .bind(&self.keywords)
-            .bind(self.kind.as_str())
+    fn bind_to<'a>(&'a self, paths: &'a [String], values: &mut Vec<&'a dyn ToSql>) {
+        values.extend([
+            &paths[self.path_idx] as &dyn ToSql,
+            &self.breadcrumb,
+            &self.text,
+            &self.stemmed,
+            &self.keywords,
+            &self.kind,
+        ]);
     }
 }
 
@@ -2117,15 +2187,13 @@ impl BulkInsertRow for LinkRow {
     const FOOTER: &'static str = "";
     const COLS: usize = 4;
 
-    fn bind_to<'q>(
-        &'q self,
-        q: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-        paths: &'q [String],
-    ) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
-        q.bind(&paths[self.path_idx])
-            .bind(&self.destination)
-            .bind(&self.dest_name)
-            .bind(self.form)
+    fn bind_to<'a>(&'a self, paths: &'a [String], values: &mut Vec<&'a dyn ToSql>) {
+        values.extend([
+            &paths[self.path_idx] as &dyn ToSql,
+            &self.destination,
+            &self.dest_name,
+            &self.form,
+        ]);
     }
 }
 
@@ -2134,12 +2202,8 @@ impl BulkInsertRow for LabelRow {
     const FOOTER: &'static str = " ON CONFLICT(name, path) DO NOTHING";
     const COLS: usize = 2;
 
-    fn bind_to<'q>(
-        &'q self,
-        q: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-        paths: &'q [String],
-    ) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
-        q.bind(&self.name).bind(&paths[self.path_idx])
+    fn bind_to<'a>(&'a self, paths: &'a [String], values: &mut Vec<&'a dyn ToSql>) {
+        values.extend([&self.name as &dyn ToSql, &paths[self.path_idx]]);
     }
 }
 
@@ -2149,17 +2213,15 @@ impl BulkInsertRow for PropertyRow {
     const FOOTER: &'static str = " ON CONFLICT(path, key, list_index) DO NOTHING";
     const COLS: usize = 6;
 
-    fn bind_to<'q>(
-        &'q self,
-        q: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-        paths: &'q [String],
-    ) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
-        q.bind(&paths[self.path_idx])
-            .bind(&self.key)
-            .bind(self.list_index)
-            .bind(self.value_type)
-            .bind(&self.value_text)
-            .bind(self.value_num)
+    fn bind_to<'a>(&'a self, paths: &'a [String], values: &mut Vec<&'a dyn ToSql>) {
+        values.extend([
+            &paths[self.path_idx] as &dyn ToSql,
+            &self.key,
+            &self.list_index,
+            &self.value_type,
+            &self.value_text,
+            &self.value_num,
+        ]);
     }
 }
 
@@ -2168,21 +2230,19 @@ impl BulkInsertRow for PropertyKeyRow {
     const FOOTER: &'static str = " ON CONFLICT(path, key) DO NOTHING";
     const COLS: usize = 3;
 
-    fn bind_to<'q>(
-        &'q self,
-        q: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
-        paths: &'q [String],
-    ) -> sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
-        q.bind(&paths[self.path_idx])
-            .bind(&self.key)
-            .bind(self.value_type)
+    fn bind_to<'a>(&'a self, paths: &'a [String], values: &mut Vec<&'a dyn ToSql>) {
+        values.extend([
+            &paths[self.path_idx] as &dyn ToSql,
+            &self.key,
+            &self.value_type,
+        ]);
     }
 }
 
 /// Generic chunked multi-row INSERT. Builds `<HEADER>(?, …), (?, …)<FOOTER>`,
 /// chunking so binds-per-statement stays under `SQLITE_PARAM_BUDGET`.
-async fn bulk_insert<R: BulkInsertRow>(
-    tx: &mut Transaction<'_, Sqlite>,
+fn bulk_insert<R: BulkInsertRow>(
+    tx: &Transaction<'_>,
     rows: &[R],
     paths: &[String],
 ) -> Result<(), DBError> {
@@ -2197,11 +2257,11 @@ async fn bulk_insert<R: BulkInsertRow>(
             placeholders(chunk.len(), R::COLS),
             R::FOOTER
         );
-        let mut q = sqlx::query(&sql);
+        let mut values: Vec<&dyn ToSql> = Vec::with_capacity(chunk.len() * R::COLS);
         for r in chunk {
-            q = r.bind_to(q, paths);
+            r.bind_to(paths, &mut values);
         }
-        q.execute(&mut **tx).await?;
+        tx.execute(&sql, &*values).map_err(DBError::sqlite)?;
     }
     Ok(())
 }
@@ -2220,16 +2280,17 @@ fn dir_prefix(path: &VaultPath) -> String {
 
 /// `(path, hash)` of every indexed note under `directory` (recursively),
 /// read inside the caller's transaction.
-async fn notes_under(
-    tx: &mut Transaction<'_, Sqlite>,
+fn notes_under(
+    tx: &Transaction<'_>,
     directory: &VaultPath,
 ) -> Result<Vec<(VaultPath, u64)>, DBError> {
     let pattern = escape_like_pattern(&dir_prefix(directory));
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT path, hash FROM notes WHERE path LIKE (? || '%') ESCAPE '\\'")
-            .bind(&pattern)
-            .fetch_all(&mut **tx)
-            .await?;
+    let rows: Vec<(String, String)> = query_rows(
+        tx,
+        "SELECT path, hash FROM notes WHERE path LIKE (? || '%') ESCAPE '\\'",
+        [pattern],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     Ok(rows
         .into_iter()
         .map(|(path, hash)| (VaultPath::new(&path), hash.parse().unwrap_or(0)))
@@ -2259,57 +2320,47 @@ fn like_pattern(s: &str) -> String {
     escape_like_pattern(s).replace('*', "%")
 }
 
-async fn rename_note(
-    tx: &mut Transaction<'_, Sqlite>,
-    from: &VaultPath,
-    to: &VaultPath,
-) -> Result<(), DBError> {
+fn rename_note(tx: &Transaction<'_>, from: &VaultPath, to: &VaultPath) -> Result<(), DBError> {
     let (new_base_path, new_note_name) = to.get_parent_path();
+    let (from, to) = (from.to_string(), to.to_string());
 
-    sqlx::query("UPDATE notes SET path = ?, basePath = ?, noteName = ? WHERE path = ?")
-        .bind(to.to_string())
-        .bind(new_base_path.to_string())
-        .bind(&new_note_name)
-        .bind(from.to_string())
-        .execute(&mut **tx)
-        .await?;
+    execute_cached(
+        tx,
+        "UPDATE notes SET path = ?, basePath = ?, noteName = ? WHERE path = ?",
+        params![to, new_base_path.to_string(), new_note_name, from],
+    )?;
 
-    sqlx::query("UPDATE links SET source = ? WHERE source = ?")
-        .bind(to.to_string())
-        .bind(from.to_string())
-        .execute(&mut **tx)
-        .await?;
+    execute_cached(
+        tx,
+        "UPDATE links SET source = ? WHERE source = ?",
+        params![to, from],
+    )?;
 
     // Path links to the note follow it. Name links are left alone: a
     // rewritten backlink victim is reindexed from its new text in the same
     // transaction, and any other name link still names what it named (it is
     // resolved at query time) — never a mass rewrite of every same-named row.
-    sqlx::query(&format!(
-        "UPDATE links SET destination = ?, dest_name = ? \
-         WHERE form = '{LINK_FORM_PATH}' AND destination = ?"
-    ))
-    .bind(to.to_string())
-    .bind(&new_note_name)
-    .bind(from.to_string())
-    .execute(&mut **tx)
-    .await?;
+    execute_cached(
+        tx,
+        &format!(
+            "UPDATE links SET destination = ?, dest_name = ? \
+             WHERE form = '{LINK_FORM_PATH}' AND destination = ?"
+        ),
+        params![to, new_note_name, from],
+    )?;
 
     for table in NOTE_PATH_TABLES {
-        sqlx::query(&format!("UPDATE {table} SET path = ? WHERE path = ?"))
-            .bind(to.to_string())
-            .bind(from.to_string())
-            .execute(&mut **tx)
-            .await?;
+        execute_cached(
+            tx,
+            &format!("UPDATE {table} SET path = ? WHERE path = ?"),
+            params![to, from],
+        )?;
     }
 
     Ok(())
 }
 
-async fn rename_directory(
-    tx: &mut Transaction<'_, Sqlite>,
-    from: &VaultPath,
-    to: &VaultPath,
-) -> Result<(), DBError> {
+fn rename_directory(tx: &Transaction<'_>, from: &VaultPath, to: &VaultPath) -> Result<(), DBError> {
     // Stored (no trailing separator) form for exact basePath matches, and the
     // prefix form for everything nested deeper.
     let from_base = from.to_string();
@@ -2322,94 +2373,70 @@ async fn rename_directory(
     // Direct children: their basePath equals `from` exactly (basePath is
     // stored without a trailing separator), so the prefix LIKE below cannot
     // match them.
-    sqlx::query(
+    execute_cached(
+        tx,
         "UPDATE notes SET path = ? || SUBSTR(path, LENGTH(?) + 1), basePath = ? WHERE basePath = ?",
-    )
-    .bind(&to)
-    .bind(&from)
-    .bind(&to_base)
-    .bind(&from_base)
-    .execute(&mut **tx)
-    .await?;
+        params![to, from, to_base, from_base],
+    )?;
 
     let notes_sql = "UPDATE notes SET path = ? || SUBSTR(path, LENGTH(?) + 1), basePath = ? || SUBSTR(basePath, LENGTH(?) + 1) WHERE basePath LIKE (? || '%') ESCAPE '\\'";
-    sqlx::query(notes_sql)
-        .bind(&to)
-        .bind(&from)
-        .bind(&to)
-        .bind(&from)
-        .bind(&from_escaped)
-        .execute(&mut **tx)
-        .await?;
+    execute_cached(tx, notes_sql, params![to, from, to, from, from_escaped])?;
 
-    sqlx::query(
+    execute_cached(
+        tx,
         "UPDATE links SET source = ? || SUBSTR(source, LENGTH(?) + 1) WHERE source LIKE (? || '%') ESCAPE '\\'",
-    )
-    .bind(&to)
-    .bind(&from)
-    .bind(&from_escaped)
-    .execute(&mut **tx)
-    .await?;
+        params![to, from, from_escaped],
+    )?;
 
-    sqlx::query(&format!("UPDATE links SET destination = ? || SUBSTR(destination, LENGTH(?) + 1) WHERE form = '{LINK_FORM_PATH}' AND destination LIKE (? || '%') ESCAPE '\\'"))
-        .bind(&to)
-        .bind(&from)
-        .bind(&from_escaped)
-        .execute(&mut **tx)
-        .await?;
+    execute_cached(
+        tx,
+        &format!("UPDATE links SET destination = ? || SUBSTR(destination, LENGTH(?) + 1) WHERE form = '{LINK_FORM_PATH}' AND destination LIKE (? || '%') ESCAPE '\\'"),
+        params![to, from, from_escaped],
+    )?;
 
     for table in NOTE_PATH_TABLES {
-        sqlx::query(&format!(
-            "UPDATE {table} SET path = ? || SUBSTR(path, LENGTH(?) + 1) WHERE path LIKE (? || '%') ESCAPE '\\'"
-        ))
-        .bind(&to)
-        .bind(&from)
-        .bind(&from_escaped)
-        .execute(&mut **tx)
-        .await?;
+        execute_cached(
+            tx,
+            &format!(
+                "UPDATE {table} SET path = ? || SUBSTR(path, LENGTH(?) + 1) WHERE path LIKE (? || '%') ESCAPE '\\'"
+            ),
+            params![to, from, from_escaped],
+        )?;
     }
 
     Ok(())
 }
 
-async fn delete_directories(
-    tx: &mut Transaction<'_, Sqlite>,
-    directories: &[VaultPath],
-) -> Result<(), DBError> {
-    if !directories.is_empty() {
-        for directory in directories {
-            delete_directory(tx, directory).await?;
-        }
+fn delete_directories(tx: &Transaction<'_>, directories: &[VaultPath]) -> Result<(), DBError> {
+    for directory in directories {
+        delete_directory(tx, directory)?;
     }
     Ok(())
 }
 
-async fn delete_directory(
-    tx: &mut Transaction<'_, Sqlite>,
-    directory_path: &VaultPath,
-) -> Result<(), DBError> {
+fn delete_directory(tx: &Transaction<'_>, directory_path: &VaultPath) -> Result<(), DBError> {
     let pattern = escape_like_pattern(&dir_prefix(directory_path));
 
-    sqlx::query("DELETE FROM notes WHERE path LIKE (? || '%') ESCAPE '\\'")
-        .bind(&pattern)
-        .execute(&mut **tx)
-        .await?;
+    execute_cached(
+        tx,
+        "DELETE FROM notes WHERE path LIKE (? || '%') ESCAPE '\\'",
+        [&pattern],
+    )?;
 
     // Clear both sides of the links table — outbound (source) and inbound
     // (destination) — so backlinks pointing to deleted notes don't linger.
-    sqlx::query("DELETE FROM links WHERE source LIKE (? || '%') ESCAPE '\\' OR destination LIKE (? || '%') ESCAPE '\\'")
-        .bind(&pattern)
-        .bind(&pattern)
-        .execute(&mut **tx)
-        .await?;
+    execute_cached(
+        tx,
+        "DELETE FROM links WHERE source LIKE (? || '%') ESCAPE '\\' OR destination LIKE (? || '%') ESCAPE '\\'",
+        [&pattern, &pattern],
+    )?;
 
     for table in NOTE_PATH_TABLES {
-        sqlx::query(&format!(
-            "DELETE FROM {table} WHERE path LIKE (? || '%') ESCAPE '\\'"
-        ))
-        .bind(&pattern)
-        .execute(&mut **tx)
-        .await?;
+        execute_cached(
+            tx,
+            &format!("DELETE FROM {table} WHERE path LIKE (? || '%') ESCAPE '\\'"),
+            [&pattern],
+        )?;
     }
 
     Ok(())

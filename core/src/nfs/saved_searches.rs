@@ -7,6 +7,7 @@ use crate::system::SystemPath;
 
 use serde::{Deserialize, Serialize};
 
+use crate::blocking_work::run_io;
 use crate::error::FSError;
 
 /// A named query. `query` is stored verbatim, including any TUI query
@@ -44,35 +45,44 @@ pub fn saved_search_name_matches(a: &str, b: &str) -> bool {
 
 /// Read all saved searches. Returns an empty list if the file does not
 /// exist yet (a fresh vault has none).
-pub async fn read_saved_searches(workspace_path: &SystemPath) -> Result<Vec<SavedSearch>, FSError> {
+pub(crate) async fn read_saved_searches(
+    workspace_path: &SystemPath,
+) -> Result<Vec<SavedSearch>, FSError> {
     let path = saved_searches_path(workspace_path);
-    match tokio::fs::read_to_string(&path).await {
-        Ok(body) => {
-            let parsed: SavedSearchFile =
-                toml::from_str(&body).map_err(|e| FSError::SerializationError(e.to_string()))?;
-            Ok(parsed.search)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(FSError::ReadFileError(e)),
-    }
+    run_io(
+        "saved searches read",
+        move || match std::fs::read_to_string(&path) {
+            Ok(body) => {
+                let parsed: SavedSearchFile = toml::from_str(&body)
+                    .map_err(|e| FSError::SerializationError(e.to_string()))?;
+                Ok(parsed.search)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(FSError::ReadFileError(e)),
+        },
+    )
+    .await
 }
 
 /// Write the full saved-search list, creating `.kimun/` if needed.
-pub async fn write_saved_searches(
+pub(crate) async fn write_saved_searches(
     workspace_path: &SystemPath,
     searches: &[SavedSearch],
 ) -> Result<(), FSError> {
     let path = saved_searches_path(workspace_path);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
     let file = SavedSearchFile {
         search: searches.to_vec(),
     };
     let body =
         toml::to_string_pretty(&file).map_err(|e| FSError::SerializationError(e.to_string()))?;
-    tokio::fs::write(&path, body).await?;
-    Ok(())
+    run_io("saved searches write", move || {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, body)?;
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]

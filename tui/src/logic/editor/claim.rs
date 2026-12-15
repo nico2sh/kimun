@@ -2,7 +2,7 @@
 //! what following a link resolves to, which surface holds input, the clipboard
 //! image, and the small text predicates the paste and autocomplete paths use.
 
-use kimun_core::note::scan::LinkSpanKind;
+use kimun_core::toolkit::scan::LinkSpanKind;
 
 /// What following resolves to — the **follow target** under the cursor.
 ///
@@ -75,7 +75,7 @@ pub type RowTargets = Vec<(std::ops::Range<usize>, FollowTarget)>;
 /// only in part: a label holds no `[`, `]`, `(` or `)`, and a link starts
 /// and ends with one of them.
 pub(crate) fn follow_targets_in_line(line: &str) -> RowTargets {
-    let mut spans: RowTargets = kimun_core::note::scan::link_char_spans(line)
+    let mut spans: RowTargets = kimun_core::toolkit::scan::link_char_spans(line)
         .into_iter()
         .map(|span| {
             (
@@ -184,7 +184,7 @@ pub(crate) fn table_scroll_cells(pointer: &crate::logic::input::PointerInput) ->
 }
 
 pub(crate) fn linkable_url(s: &str) -> Option<&str> {
-    kimun_core::note::scan::url_with_allowed_scheme(s, LINKABLE_PASTE_SCHEMES)
+    kimun_core::toolkit::scan::url_with_allowed_scheme(s, LINKABLE_PASTE_SCHEMES)
 }
 
 /// If `clip` is a linkable URL and `selection` is non-empty, returns
@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn follow_targets_in_line_lists_links_then_labels_in_order() {
-        use kimun_core::note::scan::LinkSpanKind;
+        use kimun_core::toolkit::scan::LinkSpanKind;
         let line = "[[w]] [m](p.md) ![i](img.png) #lab [[a #b]]";
         let link = |target: &str, kind| FollowTarget::Link {
             target: target.to_string(),

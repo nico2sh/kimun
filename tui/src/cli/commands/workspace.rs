@@ -6,14 +6,14 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use color_eyre::eyre::{Result, eyre};
+use kimun_core::EditOrigin;
 use kimun_core::error::VaultError;
-use kimun_core::{NoteVault, SystemPath, VaultConfig};
 
 use kimun_core::system;
 
-use crate::settings::{
-    AppSettings, config_migration::CURRENT_CONFIG_VERSION, workspace_config::WorkspaceConfig,
-};
+use kimun_core::workspace::{RegistryError, WorkspaceRegistry};
+
+use crate::settings::{AppSettings, RegistryUpdateError};
 
 #[derive(Subcommand, Debug)]
 pub enum WorkspaceSubcommand {
@@ -66,23 +66,10 @@ pub async fn run(subcommand: WorkspaceSubcommand, settings: &mut AppSettings) ->
 }
 
 async fn run_init(settings: &mut AppSettings, name: Option<String>, path: PathBuf) -> Result<()> {
-    // Ensure workspace_config exists
-    if settings.workspace_config.is_none() {
-        settings.workspace_config = Some(WorkspaceConfig::new_empty());
-    }
-
-    let ws_config = settings
-        .workspace_config
-        .as_ref()
-        .expect("workspace_config must exist after init");
-
-    // Workspace name is lowercased here because it backs case-insensitive
-    // cache and history filenames; same lowering must apply to the DB path
-    // computed below and the eventual add_workspace key.
     let workspace_name = match name {
-        Some(n) => n.to_lowercase(),
+        Some(n) => WorkspaceRegistry::normalize_name(&n).map_err(name_error)?,
         None => {
-            if ws_config.workspaces.is_empty() {
+            if settings.registry().is_empty() {
                 "default".to_string()
             } else {
                 return Err(eyre!(
@@ -93,22 +80,10 @@ async fn run_init(settings: &mut AppSettings, name: Option<String>, path: PathBu
         }
     };
 
-    // Validate before anything derived from the name touches the filesystem.
-    // `add_workspace` validates too, but only after the cache file below has
-    // already been created at `<cache_dir>/<name>.kimuncache` — a name with
-    // `..` or a separator in it puts that file (plus its journal sidecars and
-    // any parent directories) outside the cache directory entirely, and
-    // the command then aborts having already written them.
-    kimun_core::nfs::filename::validate_filename(&workspace_name).map_err(|e| eyre!("{}", e))?;
-
-    if ws_config.workspaces.contains_key(&workspace_name) {
-        let existing_path = &ws_config.workspaces[&workspace_name].path;
-        return Err(eyre!(
-            "Workspace '{}' already exists at {}. \
-             Use a different name or remove the existing workspace first.",
-            workspace_name,
-            existing_path.display()
-        ));
+    // Checked before the folder is created, with the copy just loaded. The
+    // registry checks again when the entry is written.
+    if let Some(existing) = settings.registry().get(&workspace_name) {
+        return Err(duplicate_on_init(&workspace_name, Some(&existing.path)));
     }
 
     // Validate/create the target path
@@ -124,28 +99,33 @@ async fn run_init(settings: &mut AppSettings, name: Option<String>, path: PathBu
         println!("Created directory: {}", path.display());
     }
 
-    // The entry goes in BEFORE the index is named. `add_workspace` is what
-    // mints the key the files are called after, so asking for the index first
-    // would create it under the workspace's *name* and then look for it under
-    // the key — a database written once and never found again. Nothing is
-    // persisted until `save_to_disk` below, so bailing out after this point
-    // leaves the config on disk untouched.
-    let ws_config_mut = settings
-        .workspace_config
-        .as_mut()
-        .expect("workspace_config must exist after init");
-    ws_config_mut
-        .add_workspace(
-            workspace_name.clone(),
-            canonical_path.clone().into_path_buf(),
-        )
-        .map_err(|e| eyre!("{}", e))?;
+    // The entry goes in BEFORE the index is named. The registry mints the key
+    // the files are called after, so asking for the index first would create
+    // it under the workspace's *name* and then look for it under the key: a
+    // database written once and never found again.
+    let folder = canonical_path.clone().into_path_buf();
+    settings
+        .update_registry(|r| r.add(&workspace_name, folder))
+        .map_err(|e| match e {
+            RegistryUpdateError::Registry(RegistryError::Duplicate { name }) => {
+                duplicate_on_init(&name, None)
+            }
+            RegistryUpdateError::Registry(e) => name_error(e),
+            e => eyre!("{}", e),
+        })?;
 
     println!("Initializing workspace database...");
-    let cache_path = settings.index_for(&workspace_name);
-    let vault = NoteVault::new(VaultConfig::new(canonical_path.clone()).with_index(cache_path))
+    let hint = registered_hint(&workspace_name);
+    let workspace = settings
+        .registry()
+        .get(&workspace_name)
+        .ok_or_else(|| eyre!("Workspace '{}' not found.", workspace_name))?
+        .workspace(&workspace_name)
+        .map_err(|e| eyre!("Failed to create vault at {}: {}{hint}", canonical_path, e))?;
+    let vault = workspace
+        .open(settings.cache_dir_resolved(), EditOrigin::Person)
         .await
-        .map_err(|e| eyre!("Failed to create vault at {}: {}", canonical_path, e))?;
+        .map_err(|e| eyre!("Failed to create vault at {}: {}{hint}", canonical_path, e))?;
     let init_result = vault.validate_and_init().await;
     // This vault existed only to create the database; release its handle on the
     // cache file rather than leaving that to pool drop, which merely schedules
@@ -155,74 +135,92 @@ async fn run_init(settings: &mut AppSettings, name: Option<String>, path: PathBu
     // init leaves the cache file on disk, so bailing out with it still open is
     // the same locked file with nobody left holding a handle to close it.
     vault.close().await;
-    init_result.map_err(|e| eyre!("Failed to initialize vault database: {}", e))?;
-
-    settings.config_version = CURRENT_CONFIG_VERSION;
-    settings.save_to_disk()?;
+    init_result.map_err(|e| eyre!("Failed to initialize vault database: {}{hint}", e))?;
 
     println!(
         "Workspace '{}' initialized at {}",
         workspace_name, canonical_path
     );
 
-    let ws_config = settings
-        .workspace_config
-        .as_ref()
-        .expect("workspace_config must exist after init");
-    if ws_config.global.current_workspace == workspace_name {
+    if settings.registry().current_name() == Some(workspace_name.as_str()) {
         println!("Set as current workspace.");
     }
 
     Ok(())
 }
 
+/// What `init` adds to an error that comes after the entry is written. The
+/// workspace stays registered, so a second `init` is refused as a duplicate.
+fn registered_hint(name: &str) -> String {
+    format!(
+        "\nThe workspace '{name}' is registered. Fix the folder, then run \
+         `kimun workspace reindex --name {name}` to build its index."
+    )
+}
+
+/// The message for a name the registry refused as a name: the filename rule's
+/// own text, as before the registry moved to core.
+fn name_error(e: RegistryError) -> color_eyre::eyre::Report {
+    match e {
+        RegistryError::InvalidName { error, .. } => eyre!("{}", error),
+        e => eyre!("{}", e),
+    }
+}
+
+/// The message for `init` with a name already in use.
+fn duplicate_on_init(name: &str, existing: Option<&std::path::Path>) -> color_eyre::eyre::Report {
+    match existing {
+        Some(path) => eyre!(
+            "Workspace '{}' already exists at {}. \
+             Use a different name or remove the existing workspace first.",
+            name,
+            path.display()
+        ),
+        None => eyre!(
+            "Workspace '{}' already exists. \
+             Use a different name or remove the existing workspace first.",
+            name
+        ),
+    }
+}
+
 fn run_list(settings: &AppSettings) -> Result<()> {
-    match &settings.workspace_config {
-        None => {
-            println!("No workspaces configured. Run 'kimun workspace init <path>' to create one.");
-        }
-        Some(ws_config) => {
-            if ws_config.workspaces.is_empty() {
-                println!(
-                    "No workspaces configured. Run 'kimun workspace init <path>' to create one."
-                );
-            } else {
-                println!("Configured workspaces:");
-                let mut names: Vec<&String> = ws_config.workspaces.keys().collect();
-                names.sort();
-                for name in names {
-                    let entry = &ws_config.workspaces[name];
-                    let marker = if name == &ws_config.global.current_workspace {
-                        "* "
-                    } else {
-                        "  "
-                    };
-                    println!("{}{}  ({})", marker, name, entry.path.display());
-                }
-            }
-        }
+    let registry = settings.registry();
+    if registry.is_empty() {
+        println!("No workspaces configured. Run 'kimun workspace init <path>' to create one.");
+        return Ok(());
+    }
+    println!("Configured workspaces:");
+    for (name, entry) in registry.entries() {
+        let marker = if registry.current_name_raw() == name {
+            "* "
+        } else {
+            "  "
+        };
+        println!("{}{}  ({})", marker, name, entry.path.display());
     }
     Ok(())
 }
 
-fn run_use(settings: &mut AppSettings, name: String) -> Result<()> {
-    let ws_config = settings
-        .workspace_config
-        .as_ref()
-        .ok_or_else(|| eyre!("No workspaces configured."))?;
+/// The message for `use` with a name that has no workspace.
+fn not_found_on_use(settings: &AppSettings, name: &str) -> color_eyre::eyre::Report {
+    let available: Vec<&str> = settings.registry().entries().map(|(n, _)| n).collect();
+    eyre!(
+        "Workspace '{}' not found. Available workspaces: {}",
+        name,
+        available.join(", ")
+    )
+}
 
-    let entry = ws_config.get_workspace(&name).ok_or_else(|| {
-        let available: Vec<&String> = ws_config.workspaces.keys().collect();
-        eyre!(
-            "Workspace '{}' not found. Available workspaces: {}",
-            name,
-            available
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    })?;
+fn run_use(settings: &mut AppSettings, name: String) -> Result<()> {
+    if settings.workspace_config.is_none() {
+        return Err(eyre!("No workspaces configured."));
+    }
+
+    let entry = settings
+        .registry()
+        .get(&name)
+        .ok_or_else(|| not_found_on_use(settings, &name))?;
 
     // Validate workspace path still exists
     if !entry.effective_path().exists() {
@@ -234,86 +232,86 @@ fn run_use(settings: &mut AppSettings, name: String) -> Result<()> {
         ));
     }
 
-    settings
-        .workspace_config
-        .as_mut()
-        .expect("workspace_config must exist")
-        .global
-        .current_workspace = name.clone();
-    settings.save_to_disk()?;
+    settings.switch_workspace(&name).map_err(|e| match e {
+        RegistryUpdateError::Registry(RegistryError::NotFound { .. }) => {
+            not_found_on_use(settings, &name)
+        }
+        e => eyre!("{}", e),
+    })?;
 
     println!("Switched to workspace '{}'.", name);
     Ok(())
 }
 
 fn run_rename(settings: &mut AppSettings, old_name: String, new_name: String) -> Result<()> {
-    let new_name = new_name.to_lowercase();
-    kimun_core::nfs::filename::validate_filename(&new_name).map_err(|e| eyre!("{}", e))?;
+    let new_name = WorkspaceRegistry::normalize_name(&new_name).map_err(name_error)?;
 
-    let ws_config = settings
-        .workspace_config
-        .as_ref()
-        .ok_or_else(|| eyre!("No workspaces configured."))?;
-
-    if !ws_config.workspaces.contains_key(&old_name) {
-        return Err(eyre!("Workspace '{}' not found.", old_name));
+    if settings.workspace_config.is_none() {
+        return Err(eyre!("No workspaces configured."));
     }
-
-    if ws_config.workspaces.contains_key(&new_name) {
-        return Err(eyre!(
+    let not_found = |old: &str| eyre!("Workspace '{}' not found.", old);
+    let duplicate = |new: &str| {
+        eyre!(
             "Workspace '{}' already exists. Choose a different name.",
-            new_name
-        ));
+            new
+        )
+    };
+    if !settings.registry().contains(&old_name) {
+        return Err(not_found(&old_name));
+    }
+    if settings.registry().contains(&new_name) {
+        return Err(duplicate(&new_name));
     }
 
     // Nothing on disk moves. The index and history keep the name they were
-    // created under, which `rename_workspace` pins into the entry — see
-    // `WorkspaceEntry::file_key`. Renaming used to move an open SQLite
+    // created under, which the registry pins into the entry (see
+    // `WorkspaceEntry::file_key`). Renaming used to move an open SQLite
     // database, and Windows will not move a file any handle still holds, so
     // this is the one rename that cannot fail halfway.
-    let ws_config_mut = settings
-        .workspace_config
-        .as_mut()
-        .expect("workspace_config must exist after init");
-    let renamed = ws_config_mut.rename_workspace(&old_name, new_name.clone());
-    debug_assert!(renamed, "entry existence was checked above");
-
-    settings.save_to_disk()?;
+    settings
+        .update_registry(|r| r.rename(&old_name, &new_name))
+        .map_err(|e| match e {
+            RegistryUpdateError::Registry(RegistryError::NotFound { name }) => not_found(&name),
+            RegistryUpdateError::Registry(RegistryError::Duplicate { name }) => duplicate(&name),
+            RegistryUpdateError::Registry(e) => name_error(e),
+            e => eyre!("{}", e),
+        })?;
 
     println!("Workspace '{}' renamed to '{}'.", old_name, new_name);
     Ok(())
 }
 
 fn run_remove(settings: &mut AppSettings, name: String) -> Result<()> {
-    let ws_config = settings
-        .workspace_config
-        .as_ref()
-        .ok_or_else(|| eyre!("No workspaces configured."))?;
-
-    if !ws_config.workspaces.contains_key(&name) {
-        return Err(eyre!("Workspace '{}' not found.", name));
+    if settings.workspace_config.is_none() {
+        return Err(eyre!("No workspaces configured."));
     }
-
-    if ws_config.global.current_workspace == name {
-        return Err(eyre!(
+    let not_found = |name: &str| eyre!("Workspace '{}' not found.", name);
+    let is_current = |name: &str| {
+        eyre!(
             "Cannot remove the current workspace '{}'. \
              Switch to a different workspace first with: kimun workspace use <name>",
             name
-        ));
+        )
+    };
+    if !settings.registry().contains(&name) {
+        return Err(not_found(&name));
+    }
+    if settings.registry().current_name_raw() == name {
+        return Err(is_current(&name));
     }
 
-    // Read before the entry goes: the file names come from its `file_key`.
-    let (index, history) = settings.workspace_artifacts(&name);
+    let entry = settings
+        .update_registry(|r| r.remove(&name))
+        .map_err(|e| match e {
+            RegistryUpdateError::Registry(RegistryError::NotFound { name }) => not_found(&name),
+            RegistryUpdateError::Registry(RegistryError::IsCurrent { name }) => is_current(&name),
+            e => eyre!("{}", e),
+        })?;
+
+    // Only once the entry is gone from the file. The file names come from the
+    // removed entry's `file_key`.
+    let (index, history) = settings.artifacts_of(&name, &entry);
     let leftovers = crate::settings::delete_artifacts(&index, &history);
-
-    settings
-        .workspace_config
-        .as_mut()
-        .expect("workspace_config must exist")
-        .workspaces
-        .remove(&name);
-
-    settings.save_to_disk()?;
 
     println!("Workspace '{}' removed.", name);
     if let Some(report) = leftover_report(&leftovers) {
@@ -337,22 +335,22 @@ fn leftover_report(leftovers: &[String]) -> Option<String> {
 }
 
 async fn run_reindex(settings: &AppSettings, name: Option<String>) -> Result<()> {
-    let ws_config = settings
-        .workspace_config
-        .as_ref()
-        .ok_or_else(|| eyre!("No workspaces configured."))?;
+    if settings.workspace_config.is_none() {
+        return Err(eyre!("No workspaces configured."));
+    }
 
     let workspace_name = match name {
         Some(n) => n,
-        None => ws_config.global.current_workspace.clone(),
+        None => settings.registry().current_name_raw().to_string(),
     };
 
     if workspace_name.is_empty() {
         return Err(eyre!("No current workspace set. Specify a workspace name."));
     }
 
-    let entry = ws_config
-        .get_workspace(&workspace_name)
+    let entry = settings
+        .registry()
+        .get(&workspace_name)
         .ok_or_else(|| eyre!("Workspace '{}' not found.", workspace_name))?;
 
     if !entry.effective_path().exists() {
@@ -365,12 +363,13 @@ async fn run_reindex(settings: &AppSettings, name: Option<String>) -> Result<()>
 
     println!("Reindexing workspace '{}'...", workspace_name);
 
-    let cache_path = settings.index_for(&workspace_name);
-    let workspace_path = SystemPath::try_absolute(entry.effective_path())
+    let workspace = entry
+        .workspace(&workspace_name)
         .map_err(|e| eyre!("Workspace '{}' has an unusable path: {}", workspace_name, e))?;
-    let vault = NoteVault::new(VaultConfig::new(workspace_path.clone()).with_index(cache_path))
+    let vault = workspace
+        .open(settings.cache_dir_resolved(), EditOrigin::Person)
         .await
-        .map_err(|e| eyre!("Failed to open vault at {}: {}", workspace_path, e))?;
+        .map_err(|e| eyre!("Failed to open vault at {}: {}", workspace.root(), e))?;
 
     let index_result = vault.recreate_index().await;
     // Reindexing is done with the vault; close it (on the error paths too)

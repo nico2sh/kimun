@@ -1,7 +1,8 @@
 use crate::system::SystemPath;
 use std::path::Path;
 
-use super::{resolve_path_on_disk, VaultPath};
+use super::{resolve_path_on_disk_blocking, VaultPath};
+use crate::blocking_work::{run_blocking, run_io};
 use crate::error::FSError;
 
 /// Where one backup went: the note it holds the old text of, and the backup
@@ -85,17 +86,25 @@ async fn purge_old_backups(backups_root: &Path) {
         return;
     }
     let cutoff = today - chrono::Duration::days(BACKUP_RETENTION_DAYS);
-    let mut entries = match tokio::fs::read_dir(backups_root).await {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name();
-        if let Some(date) = crate::dates::parse_iso_date(&name.to_string_lossy()) {
-            if date < cutoff {
-                let _ = tokio::fs::remove_dir_all(entry.path()).await;
+    let root = backups_root.to_path_buf();
+    let swept = run_blocking("backup purge", move || {
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { break };
+            let name = entry.file_name();
+            if let Some(date) = crate::dates::parse_iso_date(&name.to_string_lossy()) {
+                if date < cutoff {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
             }
         }
+        true
+    })
+    .await;
+    if !matches!(swept, Ok(true)) {
+        return;
     }
     *LAST_PURGE.lock().expect("last purge lock poisoned") =
         Some((backups_root.to_path_buf(), today));
@@ -105,15 +114,14 @@ async fn purge_old_backups(backups_root: &Path) {
 /// then time-and-counter-suffixed variants, each via `create_new` so two writers
 /// racing on the same note get distinct files and no pre-image is ever clobbered.
 /// Returns the reserved (now-empty) path for the caller to copy into.
-async fn reserve_backup_dest(base: &Path) -> Result<std::path::PathBuf, FSError> {
+fn reserve_backup_dest(base: &Path) -> Result<std::path::PathBuf, FSError> {
     let mut candidate = base.to_path_buf();
     let mut attempt: u32 = 0;
     loop {
-        match tokio::fs::OpenOptions::new()
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&candidate)
-            .await
         {
             Ok(_) => return Ok(candidate),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -141,15 +149,22 @@ pub(crate) async fn backup_note(
     workspace_path: &SystemPath,
     path: &VaultPath,
 ) -> Result<Option<BackupRef>, FSError> {
-    let src = resolve_path_on_disk(workspace_path, path).await;
-    // Fail closed: only skip the backup when the source is genuinely absent.
-    // A probe error (FS unhealthy) must abort the edit, not silently proceed
-    // without a pre-image.
-    match tokio::fs::try_exists(&src).await {
-        Ok(true) => {}
-        Ok(false) => return Ok(None),
-        Err(e) => return Err(FSError::ReadFileError(e)),
-    }
+    let (workspace, note) = (workspace_path.clone(), path.clone());
+    let src = run_io("backup source check", move || {
+        let src = resolve_path_on_disk_blocking(&workspace, &note);
+        // Fail closed: only skip the backup when the source is genuinely absent.
+        // A probe error (FS unhealthy) must abort the edit, not silently proceed
+        // without a pre-image.
+        match std::fs::exists(&src) {
+            Ok(true) => Ok(Some(src)),
+            Ok(false) => Ok(None),
+            Err(e) => Err(FSError::ReadFileError(e)),
+        }
+    })
+    .await?;
+    let Some(src) = src else {
+        return Ok(None);
+    };
 
     let rel = src
         .strip_prefix(workspace_path)
@@ -161,13 +176,18 @@ pub(crate) async fn backup_note(
     purge_old_backups(&backups_root).await;
     let date = crate::dates::format_iso_date(chrono::Utc::now().date_naive());
     let base = backups_root.join(date).join(rel);
-    if let Some(parent) = base.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    // Reserve a unique name, then stream the source into it — no full read into
-    // memory, and the reserved name can't be clobbered by a concurrent backup.
-    let dest = reserve_backup_dest(&base).await?;
-    tokio::fs::copy(&src, &dest).await?;
+    let copy_src = src.clone();
+    let dest = run_io("backup copy", move || {
+        if let Some(parent) = base.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Reserve a unique name, then stream the source into it — no full read into
+        // memory, and the reserved name can't be clobbered by a concurrent backup.
+        let dest = reserve_backup_dest(&base)?;
+        std::fs::copy(&copy_src, &dest)?;
+        Ok::<_, FSError>(dest)
+    })
+    .await?;
     Ok(Some(BackupRef {
         note: path.clone(),
         file: SystemPath::try_absolute(&dest).map_err(|e| FSError::InvalidPath {

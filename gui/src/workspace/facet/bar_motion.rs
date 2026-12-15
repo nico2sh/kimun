@@ -13,7 +13,7 @@ use gpui_kit::{
     AnyElement, App, InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle,
     Styled as _, Window, div, px, relative,
 };
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 use kimun_notes::logic::facet_bar::KindCounts;
 
 use super::keys::Stop;

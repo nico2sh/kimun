@@ -26,6 +26,7 @@
 mod apply;
 mod assets;
 mod channel;
+mod file_swap;
 mod github;
 mod manifest;
 mod owned;

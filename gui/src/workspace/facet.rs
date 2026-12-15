@@ -80,8 +80,8 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::scan::Footnotes;
-use kimun_core::note::{Facet, FacetKind, MAX_RANGES};
+use kimun_core::toolkit::scan::Footnotes;
+use kimun_core::toolkit::{Facet, FacetKind, MAX_RANGES};
 use kimun_notes::logic::editor::claim::FollowTarget;
 use kimun_notes::logic::editor::footnote::PeekContent;
 use kimun_notes::logic::editor::footnote::follow::{FootnoteFollow, FootnoteTrail};

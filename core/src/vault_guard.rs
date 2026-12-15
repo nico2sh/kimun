@@ -1,8 +1,9 @@
 //! Source protection on [`NoteVault`]: the one place that decides whether an
 //! automated edit may change an entry in the sources folder that
-//! `.kimun/wiki.toml` declares (ADR 0068). A vault built without
-//! [`VaultConfig::protect_sources`](crate::VaultConfig::protect_sources) skips
-//! every check, so the human editor is never bound.
+//! `.kimun/wiki.toml` declares (ADR 0068). Protection is on for
+//! [`EditOrigin::Automated`](crate::EditOrigin::Automated). A vault opened with
+//! [`EditOrigin::Person`](crate::EditOrigin::Person) skips every check, so the
+//! human editor is never bound.
 
 use crate::error::VaultError;
 use crate::nfs::VaultPath;

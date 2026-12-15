@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+#[cfg(test)]
 use super::facet_counts::in_view_count;
 use super::facet_view::{plan_chunks, ChunkPlan};
 use super::facets::{select_blocks, Facet, FacetEntry, NoteFacets};
@@ -43,7 +44,12 @@ pub fn select_collection(notes: &[&NoteFacets], picks: &[Facet]) -> Vec<Vec<Rang
 /// The sum of [`in_view_count`] over `notes`: how many pieces `facet`
 /// gives in the collection's view under `picks`. To count every facet at
 /// once, use [`in_view_counts`](super::in_view_counts).
-pub fn in_view_count_collection(notes: &[&NoteFacets], picks: &[Facet], facet: &Facet) -> usize {
+#[cfg(test)]
+pub(crate) fn in_view_count_collection(
+    notes: &[&NoteFacets],
+    picks: &[Facet],
+    facet: &Facet,
+) -> usize {
     notes.iter().map(|n| in_view_count(n, picks, facet)).sum()
 }
 
@@ -88,7 +94,8 @@ pub fn plan_collection(
 mod tests {
     use super::*;
     use crate::nfs::VaultPath;
-    use crate::note::{note_facets, ChunkPlan, FacetKind};
+    use crate::note::facet_view::ChunkPlan;
+    use crate::note::facets::{note_facets, FacetKind};
     use std::ops::Range;
 
     fn nf(text: &str) -> NoteFacets {

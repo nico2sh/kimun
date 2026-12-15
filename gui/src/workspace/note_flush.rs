@@ -8,13 +8,16 @@
 //!    block typing.
 //! 3. [`Workspace::flush_failure_in`]: after the flush landed, is everything
 //!    written?
+//! 4. [`Workspace::problem_unless_conflict`]: a flush refused for a save
+//!    conflict stops the caller and the conflict modal asks (ADR 0091,
+//!    rule 11); any other problem is the caller's to word.
 
 use gpui_kit::{App, Context};
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::session::{FlushRequest, SaveOutcome};
 
 use super::Workspace;
-use super::note::{Closing, flush_problem};
+use super::note::{Closing, FlushFailure, flush_problem};
 
 /// Why the open note cannot be let go now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +25,8 @@ pub(super) enum FlushBlock {
     /// The window is closing.
     Closing,
     /// Another operation holds the note: a file operation, a property
-    /// write or its reload, another flush, a vault change.
+    /// write or its reload, another flush, a vault change, the answer to a
+    /// save conflict.
     Held,
     /// A note is still opening (or one is wanted).
     Opening,
@@ -53,7 +57,7 @@ impl Workspace {
         let host = self.host_in(group)?;
         if self.closing != Closing::Open {
             Some(FlushBlock::Closing)
-        } else if self.note_held() {
+        } else if self.note_held() || host.is_resolving() {
             Some(FlushBlock::Held)
         } else if host.is_switching() || host.is_open_wanted() {
             Some(FlushBlock::Opening)
@@ -107,17 +111,36 @@ impl Workspace {
     }
 
     /// What is still unwritten in `group` after its flush landed: the
-    /// flush's own problem, else text typed since (nothing types while it
-    /// runs, but a buffer still dirty must not be run over).
+    /// flush's own failure (a save conflict included), else text typed
+    /// since (nothing types while it runs, but a buffer still dirty must
+    /// not be run over).
     pub(super) fn flush_failure_in(
         &self,
         group: GroupId,
         outcome: &SaveOutcome,
         cx: &App,
-    ) -> Option<String> {
+    ) -> Option<FlushFailure> {
         flush_problem(outcome).or_else(|| {
             self.editor_dirty_in(group, cx)
-                .then(|| "the editor still has unsaved edits".to_string())
+                .then(|| FlushFailure::Problem("the editor still has unsaved edits".to_string()))
         })
+    }
+
+    /// A flush of `group` failed and its caller stops: a save conflict
+    /// opens the conflict modal and gives `None` (the modal is the one
+    /// message); any other problem comes back for the caller's own words.
+    pub(super) fn problem_unless_conflict(
+        &mut self,
+        group: GroupId,
+        failure: FlushFailure,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        match failure {
+            FlushFailure::Conflict(kind) => {
+                self.show_conflict_in(group, kind, cx);
+                None
+            }
+            FlushFailure::Problem(problem) => Some(problem),
+        }
     }
 }

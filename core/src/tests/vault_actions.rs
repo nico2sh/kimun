@@ -17,13 +17,8 @@ async fn vault_with(backup: bool, declared: bool) -> (TempDir, NoteVault) {
             WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
         write_wiki_declaration(&ws, &d).await.unwrap();
     }
-    let vault = NoteVault::new(
-        VaultConfig::new(ws)
-            .with_backup(backup)
-            .with_protected_sources(false),
-    )
-    .await
-    .unwrap();
+    let mut vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
+    vault.backup = backup;
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }

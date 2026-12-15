@@ -42,10 +42,10 @@ use commands::skill::SkillSubcommand;
 use commands::wiki::WikiSubcommand;
 use commands::workspace::WorkspaceSubcommand;
 use helpers::{
-    create_and_init_vault, load_and_resolve_workspace, load_settings, resolve_inbox_path,
+    create_and_init_vault, current_workspace, load_and_resolve_workspace, load_settings,
     resolve_quick_note_path,
 };
-use kimun_core::{NoteVault, VaultConfig};
+use kimun_core::EditOrigin;
 use output::OutputFormat;
 
 #[derive(Subcommand)]
@@ -122,19 +122,12 @@ pub async fn run_cli(command: CliCommand, config_path: Option<std::path::PathBuf
         // Vault-independent: it writes only the skill folders it is given.
         CliCommand::Skill { subcommand } => commands::skill::run(subcommand),
         CliCommand::Note { subcommand } => {
-            let (settings, workspace_path, workspace_name) =
+            let (settings, _workspace_path, workspace_name) =
                 load_and_resolve_workspace(config_path)?;
             let quick_note_path = resolve_quick_note_path(&settings);
-            let inbox_path = resolve_inbox_path(&settings);
-            let cache_path = settings.index_for(&workspace_name);
-            let mut vault = NoteVault::new(
-                VaultConfig::new(workspace_path)
-                    .with_index(cache_path)
-                    .with_backup(true)
-                    .with_protected_sources(true),
-            )
-            .await?;
-            vault.set_inbox_path(kimun_core::nfs::VaultPath::new(&inbox_path));
+            let vault = current_workspace(&settings)?
+                .open(settings.cache_dir_resolved(), EditOrigin::Automated)
+                .await?;
             // Every one-shot command closes its vault before returning: the
             // command owns that vault for its whole life, and dropping a pool
             // only schedules the close, so anything the same process does next

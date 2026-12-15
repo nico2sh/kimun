@@ -39,7 +39,7 @@ impl NoteVault {
     /// vault is listed too, as a browse of the vault lists it. Each call
     /// walks the vault tree afresh: nothing is cached, and the index is
     /// never read. Resolve a bare `![[name]]` image embed with it
-    /// ([`crate::note::resolve_image_embed`]).
+    /// (`toolkit::resolve_image_embed`).
     pub fn list_attachments(&self) -> Vec<VaultPath> {
         nfs::list_attachments(self.workspace_path())
     }

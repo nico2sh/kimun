@@ -86,6 +86,12 @@ impl<F> OverlayHost<F> {
         self.guard.opened(Instant::now());
     }
 
+    /// The conflict the active overlay asks about, when it is the
+    /// save-conflict dialog.
+    pub fn active_save_conflict(&self) -> Option<crate::logic::session::SaveConflict> {
+        self.active.as_ref().and_then(|o| o.save_conflict())
+    }
+
     /// The parked overlay's kind, `None` when nothing is parked.
     pub fn parked_kind(&self) -> Option<OverlayKind> {
         self.parked.as_ref().map(|o| o.kind())

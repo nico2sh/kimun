@@ -3,11 +3,12 @@
 //!
 //! **Workspaces** lists the configured workspaces (`workspace_rows`: sorted,
 //! the current one tagged). Its edits are made at once, as the TUI makes
-//! them, not kept in the draft: each one ([`WorkspaceEdit`]) is applied to a
-//! copy of the shared settings, the copy is written through the window's one
-//! settings write (off the UI thread), and only once it is on disk is the
-//! same edit applied to the shared settings. A failed write is shown in the
-//! section and changes nothing. Workspace edits never make the draft dirty.
+//! them, not kept in the draft: each one ([`WorkspaceEdit`]) is first tried
+//! on a copy of the registry in memory, then applied to the registry of the
+//! config file, read again from disk, and written ([`reopen::write_registry`],
+//! off the UI thread). Only once it is on disk do the shared settings take
+//! the registry as written. A failed write is shown in the section and
+//! changes nothing. Workspace edits never make the draft dirty.
 //!
 //! - **New:** a name (checked as it is typed) and a folder from the shared
 //!   [`FolderChooser`]; the folder is made through core when it does not
@@ -50,9 +51,9 @@ use gpui_kit::{
 };
 use kimun_core::IndexFile;
 use kimun_core::system::{self, SystemPath};
+use kimun_core::workspace::{RegistryError, WorkspaceRegistry};
 use kimun_notes::logic::preferences::{
     self as prefs, EditOutcome, FIRST_WORKSPACE_NAME, PreferencesModel, WorkspaceEdit,
-    WorkspaceError,
 };
 use kimun_notes::logic::startup::IndexOutcome;
 use kimun_notes::logic::workspaces::{WorkspaceRow, workspace_rows};
@@ -304,9 +305,8 @@ impl PreferencesView {
         self.settings
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .workspace_config
-            .as_ref()
-            .map_or(0, |c| c.workspaces.len())
+            .registry()
+            .len()
     }
 
     fn ws_selected_row(&self) -> Option<WorkspaceRow> {
@@ -471,10 +471,7 @@ impl PreferencesView {
         // The list is the config's map, sorted by name (`workspace_rows`).
         let ix = {
             let settings = self.settings.read().unwrap_or_else(|e| e.into_inner());
-            settings
-                .workspace_config
-                .as_ref()
-                .and_then(|c| c.workspaces.keys().position(|k| k == name))
+            settings.registry().entries().position(|(k, _)| k == name)
         };
         if let Some(ix) = ix {
             self.ws.selected = ix;
@@ -706,7 +703,7 @@ impl PreferencesView {
     fn create(&mut self, name: String, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Refused (a duplicate name, say) before anything is made on disk,
         // so a refusal leaves no stray folder behind.
-        let mut dry_run = self.initial();
+        let mut dry_run = self.registry_copy();
         let edit = WorkspaceEdit::Add {
             name: name.clone(),
             path: path.clone(),
@@ -787,7 +784,7 @@ impl PreferencesView {
             return;
         };
         if row.current {
-            let refused = WorkspaceError::IsCurrent(row.name);
+            let refused = RegistryError::IsCurrent { name: row.name };
             self.ws.message = Some(Notice::error(format!(
                 "{refused} Switch to another one first."
             )));
@@ -843,7 +840,7 @@ impl PreferencesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut candidate = self.initial();
+        let mut candidate = self.registry_copy();
         let edit = WorkspaceEdit::SetPath {
             name: name.clone(),
             path: path.clone(),
@@ -870,17 +867,19 @@ impl PreferencesView {
     ) {
         let mut candidate = self.initial();
         let edit = WorkspaceEdit::SetPath { name, path };
-        if let Err(e) = edit.apply(&mut candidate) {
+        let mut registry = candidate.registry().clone();
+        if let Err(e) = edit.apply(&mut registry) {
             self.ws.message = Some(Notice::error(e.to_string()));
             cx.notify();
             return;
         }
-        let Some((workspace, cache)) = prefs::reindex_target(&candidate) else {
+        candidate.take_registry(registry);
+        let Some((workspace, cache_dir)) = prefs::reindex_target(&candidate) else {
             self.ws.message = Some(Notice::error(prefs::SaveError::NoWorkspace.to_string()));
             cx.notify();
             return;
         };
-        self.run_reindex(Job::Move { edit }, workspace, cache, window, cx);
+        self.run_reindex(Job::Move { edit }, workspace, cache_dir, window, cx);
     }
 
     // ---- forms ------------------------------------------------------------
@@ -912,13 +911,24 @@ impl PreferencesView {
 
     // ---- the write --------------------------------------------------------
 
-    /// Apply `edit` to a copy of the settings and write it; once written,
-    /// the shared settings take it in the write's turn ([module docs](self),
-    /// [`reopen::write_settings`]). A refused edit or a failed write is
-    /// shown, and nothing changes.
+    /// A copy of the shared settings' registry, to try an edit on.
+    fn registry_copy(&self) -> WorkspaceRegistry {
+        self.settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .registry()
+            .clone()
+    }
+
+    /// Try `edit` on a copy of the registry, then write it to the registry
+    /// of the config file; once written, the shared settings take the
+    /// registry as written ([module docs](self), [`reopen::write_registry`]).
+    /// A refused edit or a failed write is shown, and nothing changes.
     fn commit_edit(&mut self, edit: WorkspaceEdit, window: &mut Window, cx: &mut Context<Self>) {
-        let mut candidate = self.initial();
-        match edit.apply(&mut candidate) {
+        let mut candidate = self.registry_copy();
+        // The copy holds this window's own pointer. The write applies the
+        // edit against the pointer on disk, which another kimün can move.
+        let own_current = match edit.apply(&mut candidate) {
             Err(e) => {
                 self.edit_refused(e.to_string(), cx);
                 return;
@@ -927,21 +937,21 @@ impl PreferencesView {
                 self.ws_close_form(window, cx);
                 return;
             }
-            Ok(_) => {}
-        }
-        // Applied to the settings as they are when the write's turn comes,
-        // not now: a write queued meanwhile (theme, sort default) must not
-        // be undone. Refused then: `edit_written` shows it, and the write
-        // leaves the settings as they were.
+            Ok(out) => out.current,
+        };
+        // Applied to the registry on disk when the write's turn comes, not
+        // to this copy: a workspace another kimün added meanwhile must not
+        // be lost. Refused then: `edit_written` shows it, and nothing is
+        // written.
         let applied = edit.clone();
-        let write = reopen::write_settings(self.store.clone(), self.settings.clone(), move |s| {
-            applied.apply(s)
+        let write = reopen::write_registry(self.store.clone(), self.settings.clone(), move |r| {
+            applied.apply(r)
         });
         self.ws.message = None;
         self.ws.task = Some(cx.spawn_in(window, async move |this, cx| {
             let written = write.await;
             this.update_in(cx, |view, window, cx| {
-                view.edit_written(edit, written, window, cx)
+                view.edit_written(edit, own_current, written, window, cx)
             })
             .ok();
         }));
@@ -967,10 +977,14 @@ impl PreferencesView {
 
     /// The edit's write landed: `written` is the edit's outcome on the
     /// shared settings (applied in the write), or the write's failure.
+    /// `own_current` says whether the edit touched this window's own
+    /// workspace. The outcome's `current` says that for the pointer on disk,
+    /// and the two differ when another kimün switched meanwhile.
     fn edit_written(
         &mut self,
         edit: WorkspaceEdit,
-        written: Result<Result<EditOutcome, WorkspaceError>, String>,
+        own_current: bool,
+        written: Result<Result<EditOutcome, RegistryError>, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1013,7 +1027,7 @@ impl PreferencesView {
                 let name = out.name.unwrap_or(new);
                 self.ws_select_name(&name);
                 self.ws.message = Some(Notice::info(format!("Renamed to '{name}'.")));
-                if out.current {
+                if own_current {
                     cx.emit(PreferencesEvent::Renamed(name));
                 }
             }
@@ -1024,7 +1038,12 @@ impl PreferencesView {
             WorkspaceEdit::Delete { name } => {
                 self.ws.selected = self.ws.selected.saturating_sub(1);
                 self.ws.message = Some(Notice::info(format!("Workspace '{name}' deleted.")));
-                if let Some((index, history)) = out.artifacts {
+                if let Some((removed, entry)) = out.removed {
+                    let (index, history) = self
+                        .settings
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .artifacts_of(&removed, &entry);
                     self.remove_artifacts(name, index, history, window, cx);
                 }
             }
@@ -1069,8 +1088,8 @@ impl PreferencesView {
         &mut self,
         model: PreferencesModel,
         theme: Theme,
-        workspace: SystemPath,
-        cache: Option<IndexFile>,
+        workspace: kimun_core::workspace::Workspace,
+        cache_dir: SystemPath,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1080,7 +1099,7 @@ impl PreferencesView {
                 theme,
             },
             workspace,
-            cache,
+            cache_dir,
             window,
             cx,
         );
@@ -1126,12 +1145,12 @@ impl PreferencesView {
         }
         let target =
             prefs::reindex_target(&self.settings.read().unwrap_or_else(|e| e.into_inner()));
-        let Some((workspace, cache)) = target else {
+        let Some((workspace, cache_dir)) = target else {
             self.index.message = Some(Notice::error(NEEDS_WORKSPACE));
             cx.notify();
             return;
         };
-        self.run_reindex(job, workspace, cache, window, cx);
+        self.run_reindex(job, workspace, cache_dir, window, cx);
     }
 
     /// Run the reindex `job` asks for on a throwaway vault, off the UI
@@ -1139,8 +1158,8 @@ impl PreferencesView {
     fn run_reindex(
         &mut self,
         job: Job,
-        workspace: SystemPath,
-        cache: Option<IndexFile>,
+        workspace: kimun_core::workspace::Workspace,
+        cache_dir: SystemPath,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1155,13 +1174,13 @@ impl PreferencesView {
         self.message = None;
         let task = cx.spawn_in(window, async move |this, cx| {
             let outcome = if fast {
-                match tokio::spawn(prefs::fast_reindex(workspace, cache)).await {
+                match tokio::spawn(prefs::fast_reindex(workspace, cache_dir)).await {
                     Ok(Ok(d)) => IndexOutcome::Done(d),
                     Ok(Err(e)) => IndexOutcome::Failed(e),
                     Err(e) => IndexOutcome::Failed(e.to_string()),
                 }
             } else {
-                match tokio::spawn(prefs::reindex_new_vault(workspace, cache)).await {
+                match tokio::spawn(prefs::reindex_new_vault(workspace, cache_dir)).await {
                     Ok(outcome) => outcome,
                     Err(e) => IndexOutcome::Failed(e.to_string()),
                 }
@@ -1220,15 +1239,13 @@ impl PreferencesView {
                 cx.emit(PreferencesEvent::Reindexed);
             }
             Job::Move { edit } => {
-                // As in `commit_edit`: the shared settings when the write's
-                // turn comes, not a copy from before a long reindex; they
-                // take the move (indexed) in that turn.
+                // As in `commit_edit`: the registry on disk when the write's
+                // turn comes, not a copy from before a long reindex. The
+                // shared settings take it in that turn.
                 let applied = edit.clone();
                 let write =
-                    reopen::write_settings(self.store.clone(), self.settings.clone(), move |s| {
-                        let out = applied.apply(s);
-                        s.report_indexed();
-                        out
+                    reopen::write_registry(self.store.clone(), self.settings.clone(), move |r| {
+                        applied.apply(r)
                     });
                 let task = cx.spawn_in(window, async move |this, cx| {
                     let written = write.await;
@@ -1249,12 +1266,13 @@ impl PreferencesView {
         cx.notify();
     }
 
-    /// The moved workspace's settings are on disk and the shared settings
-    /// took the move (indexed) in the write (`written`: the edit's outcome
-    /// there): the window enters the vault there.
+    /// The moved workspace's registry is on disk and the shared settings
+    /// took it in the write (`written`: the edit's outcome there). The new
+    /// folder is indexed already, so the reindex it flagged is done, and the
+    /// window enters the vault there.
     fn move_written(
         &mut self,
-        written: Result<Result<EditOutcome, WorkspaceError>, String>,
+        written: Result<Result<EditOutcome, RegistryError>, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1269,14 +1287,18 @@ impl PreferencesView {
             }
         };
         if let Err(e) = applied {
-            // Written, but the shared settings refuse it: entering the vault
-            // would disagree with the disk, so say so and stay.
+            // The registry on disk refused it (the workspace went
+            // meanwhile, say): nothing was written, so say so and stay.
             tracing::warn!("could not apply the moved workspace: {e}");
             self.ws.message = Some(Notice::error(e.to_string()));
             window.focus(&self.sections_focus, cx);
             cx.notify();
             return;
         }
+        self.settings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .report_indexed();
         cx.emit(PreferencesEvent::Reopen {
             theme: self.original.clone(),
         });

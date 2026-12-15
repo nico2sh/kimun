@@ -2,7 +2,7 @@
 //
 // Skill CLI commands: `install` copies the Kimün agent skills into the skill
 // folders of agent apps. It writes only the skill folders, through
-// `kimun_core::system::install_files`, and keeps no record of what it did
+// `install_files`, and keeps no record of what it did
 // (ADR 0066).
 
 use std::io::Write;
@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use clap::{Subcommand, ValueEnum};
 use color_eyre::eyre::{Result, eyre};
 use kimun_core::SystemPath;
-use kimun_core::system::{self, FolderInstall, SystemError};
+use kimun_core::system::{self, SystemError};
 
+use super::folder_install::{FolderInstall, install_files};
 use super::mcp::GUIDANCE;
 use crate::cli::UserError;
 
@@ -164,7 +165,7 @@ pub fn install(
                 .iter()
                 .map(|(n, b)| (*n, b.as_slice()))
                 .collect();
-            match system::install_files(&folder, &files, opts.force) {
+            match install_files(&folder, &files, opts.force) {
                 Ok(FolderInstall::Created) => writeln!(out, "{prefix}{shown} written")?,
                 Ok(FolderInstall::Unchanged) => writeln!(out, "{prefix}{shown} unchanged")?,
                 Ok(FolderInstall::Replaced(names)) => {
@@ -267,6 +268,22 @@ mod tests {
         assert_eq!(s.files[0].1, repo_file("skills/kimun-cli/SKILL.md"));
     }
 
+    /// `run_cli` syncs the index only for the commands that use `create_and_init_vault`; the
+    /// `note` branch opens the vault without a sync. The skill must not promise more.
+    #[test]
+    fn cli_skill_says_note_commands_do_not_sync_the_index() {
+        let s = skill("kimun-cli");
+        let text = std::str::from_utf8(&s.files[0].1).unwrap();
+        assert!(
+            !text.contains("Each CLI command opens the vault first"),
+            "the skill still says that every command syncs the index"
+        );
+        assert!(
+            text.contains("The `note` commands do not sync the index on open."),
+            "the skill does not say that `note` commands skip the sync"
+        );
+    }
+
     #[test]
     fn embedded_wiki_skill_equals_the_repository_file() {
         let s = skill("kimun-wiki");
@@ -316,7 +333,7 @@ mod tests {
     fn a_differing_folder_is_kept_without_force() {
         let tmp = TempDir::new().unwrap();
         let dir = abs(tmp.path());
-        system::install_files(&dir.join("kimun-ask"), &[("SKILL.md", b"mine")], false).unwrap();
+        install_files(&dir.join("kimun-ask"), &[("SKILL.md", b"mine")], false).unwrap();
         let (ok, text) = run_install(None, &opts(&dir, Some(SkillName::Ask), false));
         assert!(!ok);
         assert!(text.contains("kept"), "{text}");
@@ -329,7 +346,7 @@ mod tests {
     fn force_replaces_it_and_names_the_files() {
         let tmp = TempDir::new().unwrap();
         let dir = abs(tmp.path());
-        system::install_files(&dir.join("kimun-ask"), &[("SKILL.md", b"mine")], false).unwrap();
+        install_files(&dir.join("kimun-ask"), &[("SKILL.md", b"mine")], false).unwrap();
         let (ok, text) = run_install(None, &opts(&dir, Some(SkillName::Ask), true));
         assert!(ok, "{text}");
         assert!(text.contains("replaced"), "{text}");
@@ -344,7 +361,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = abs(tmp.path());
         let real = dir.join("elsewhere");
-        system::install_files(&real, &[("other.md", b"x")], false).unwrap();
+        install_files(&real, &[("other.md", b"x")], false).unwrap();
         std::os::unix::fs::symlink(real.as_path(), dir.join("kimun-ask").as_path()).unwrap();
         let (ok, text) = run_install(None, &opts(&dir, Some(SkillName::Ask), true));
         assert!(!ok);

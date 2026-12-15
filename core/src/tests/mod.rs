@@ -1,8 +1,10 @@
 //! Tests of the vault API in `lib.rs`, grouped by what they cover.
 
 mod action_effect;
+mod checked_save;
 mod clip_note;
 mod crlf_index;
+mod edit_origin;
 mod extract;
 mod label_api;
 mod link_resolution;
@@ -29,3 +31,5 @@ mod wiki_protection;
 mod wiki_regroup;
 mod wiki_save_source;
 mod wiki_stamp;
+mod workspace;
+mod workspace_registry;

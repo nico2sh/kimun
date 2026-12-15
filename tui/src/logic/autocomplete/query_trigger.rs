@@ -1,10 +1,10 @@
 //! The query trigger: autocomplete in a search-query box. Core's query lexer
-//! decides which token holds the cursor (`kimun_core::query_token_at`), so
+//! decides which token holds the cursor (`kimun_core::toolkit::query_token_at`), so
 //! the popup opens exactly where the parser reads a label or a note name
 //! (adr/0083). The note editor uses the note trigger in
 //! [`super::trigger`], with the Markdown rules.
 
-use kimun_core::{QueryField, query_token_at};
+use kimun_core::toolkit::{QueryField, query_token_at};
 
 use super::trigger::{TriggerContext, TriggerKind};
 

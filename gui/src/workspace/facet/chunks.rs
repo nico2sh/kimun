@@ -5,7 +5,7 @@
 //! `editor_view::measure`), so nothing here sizes a chunk.
 
 use gpui_kit::{AppContext as _, Context};
-use kimun_core::note::Reveal;
+use kimun_core::toolkit::Reveal;
 
 use super::members::chunk_plan;
 use super::{FacetEvent, FacetView};

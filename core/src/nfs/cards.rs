@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use log::warn;
 
+use crate::blocking_work::{run_blocking, run_io};
 use crate::card::{format_source_hash, source_hash_matches, Card, CardFile};
 use crate::error::FSError;
 use crate::nfs::{hash_text, VaultPath};
@@ -80,8 +81,19 @@ pub(crate) async fn read_card_file(
     workspace_path: &SystemPath,
     note: &VaultPath,
 ) -> Result<Option<(CardFile, String)>, FSError> {
+    let (workspace, note) = (workspace_path.clone(), note.clone());
+    run_io("card read", move || {
+        read_card_file_blocking(&workspace, &note)
+    })
+    .await
+}
+
+fn read_card_file_blocking(
+    workspace_path: &SystemPath,
+    note: &VaultPath,
+) -> Result<Option<(CardFile, String)>, FSError> {
     let file = card_file_path(note).to_pathbuf(workspace_path.as_path());
-    match tokio::fs::read_to_string(&file).await {
+    match std::fs::read_to_string(&file) {
         Ok(text) => Ok(Some((parse(&text, &file)?, text))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(FSError::ReadFileError(e)),
@@ -94,14 +106,25 @@ pub(crate) async fn write_card_file(
     workspace_path: &SystemPath,
     card: &CardFile,
 ) -> Result<String, FSError> {
+    let (workspace, card) = (workspace_path.clone(), card.clone());
+    run_io("card write", move || {
+        write_card_file_blocking(&workspace, &card)
+    })
+    .await
+}
+
+fn write_card_file_blocking(
+    workspace_path: &SystemPath,
+    card: &CardFile,
+) -> Result<String, FSError> {
     let file = card_file_path(&card.source_path).to_pathbuf(workspace_path.as_path());
     let mut text = serde_json::to_string_pretty(card)
         .map_err(|e| FSError::SerializationError(e.to_string()))?;
     text.push('\n');
     if let Some(parent) = file.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        std::fs::create_dir_all(parent)?;
     }
-    tokio::fs::write(&file, &text).await?;
+    std::fs::write(&file, &text)?;
     Ok(text)
 }
 
@@ -113,14 +136,26 @@ pub(crate) async fn move_card(
     from: &VaultPath,
     to: &VaultPath,
 ) -> Result<Option<String>, FSError> {
-    let Some((mut card, _)) = read_card_file(workspace_path, from).await? else {
+    let (workspace, from, to) = (workspace_path.clone(), from.clone(), to.clone());
+    run_io("card move", move || {
+        move_card_blocking(&workspace, &from, &to)
+    })
+    .await
+}
+
+fn move_card_blocking(
+    workspace_path: &SystemPath,
+    from: &VaultPath,
+    to: &VaultPath,
+) -> Result<Option<String>, FSError> {
+    let Some((mut card, _)) = read_card_file_blocking(workspace_path, from)? else {
         return Ok(None);
     };
     card.source_path = to.canonical();
-    let text = write_card_file(workspace_path, &card).await?;
+    let text = write_card_file_blocking(workspace_path, &card)?;
     let old = card_file_path(from).to_pathbuf(workspace_path.as_path());
     if old != card_file_path(to).to_pathbuf(workspace_path.as_path()) {
-        tokio::fs::remove_file(&old).await?;
+        std::fs::remove_file(&old)?;
     }
     Ok(Some(text))
 }
@@ -141,6 +176,17 @@ pub(crate) async fn on_directory_renamed(
     from: &VaultPath,
     to: &VaultPath,
 ) {
+    let (workspace, from, to) = (workspace_path.clone(), from.clone(), to.clone());
+    if let Err(e) = run_blocking("card folder move", move || {
+        move_directory_cards_blocking(&workspace, &from, &to)
+    })
+    .await
+    {
+        warn!("Could not move the cards below a renamed folder: {e}");
+    }
+}
+
+fn move_directory_cards_blocking(workspace_path: &SystemPath, from: &VaultPath, to: &VaultPath) {
     let cards_dir = cards_root().to_pathbuf(workspace_path.as_path());
     let start = cards_root()
         .append(&relative(from))
@@ -149,7 +195,7 @@ pub(crate) async fn on_directory_renamed(
     let mut folders = Vec::new();
     let mut pending = vec![start];
     while let Some(dir) = pending.pop() {
-        let mut entries = match tokio::fs::read_dir(&dir).await {
+        let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
@@ -159,17 +205,16 @@ pub(crate) async fn on_directory_renamed(
             }
         };
         folders.push(dir.clone());
-        loop {
-            let entry = match entries.next_entry().await {
-                Ok(Some(entry)) => entry,
-                Ok(None) => break,
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
                 Err(e) => {
                     warn!("Could not read card folder {}: {e}", dir.display());
                     break;
                 }
             };
             let path = entry.path();
-            match entry.file_type().await {
+            match entry.file_type() {
                 Ok(t) if t.is_dir() => pending.push(path),
                 Ok(t) if t.is_file() => {
                     let name = entry.file_name().to_string_lossy().to_string();
@@ -185,7 +230,7 @@ pub(crate) async fn on_directory_renamed(
         let Some(target) = note.relocated(from, to) else {
             continue;
         };
-        if let Err(e) = move_card(workspace_path, &note, &target).await {
+        if let Err(e) = move_card_blocking(workspace_path, &note, &target) {
             warn!("Could not move the card of {note} to {target}: {e}");
         }
     }
@@ -193,7 +238,7 @@ pub(crate) async fn on_directory_renamed(
     // refuses to go, which is what we want.
     folders.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
     for folder in folders {
-        let _ = tokio::fs::remove_dir(&folder).await;
+        let _ = std::fs::remove_dir(&folder);
     }
 }
 
@@ -211,7 +256,12 @@ pub(crate) async fn on_directory_deleted(workspace_path: &SystemPath, dir: &Vaul
     let folder = cards_root()
         .append(&relative(dir))
         .to_pathbuf(workspace_path.as_path());
-    match tokio::fs::remove_dir_all(&folder).await {
+    let removed = run_io("card folder removal", move || {
+        std::fs::remove_dir_all(&folder)?;
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
+    match removed {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!("Could not remove the cards of {dir}: {e}"),
@@ -240,13 +290,25 @@ pub(crate) async fn remove_orphan_card(
     workspace_path: &SystemPath,
     note: &VaultPath,
 ) -> Result<(), FSError> {
+    let (workspace, note) = (workspace_path.clone(), note.clone());
+    run_io("card removal", move || {
+        remove_orphan_card_blocking(&workspace, &note)
+    })
+    .await
+}
+
+fn remove_orphan_card_blocking(
+    workspace_path: &SystemPath,
+    note: &VaultPath,
+) -> Result<(), FSError> {
     let file = card_file_path(note).to_pathbuf(workspace_path.as_path());
     let mut files = vec![file.clone()];
     if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
         let name = name.to_string_lossy();
-        match tokio::fs::read_dir(dir).await {
-            Ok(mut entries) => {
-                while let Some(entry) = entries.next_entry().await? {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
                     let entry_name = entry.file_name().to_string_lossy().to_string();
                     if conflict_base(&entry_name).as_deref() == Some(name.as_ref()) {
                         files.push(entry.path());
@@ -258,7 +320,7 @@ pub(crate) async fn remove_orphan_card(
         }
     }
     for file in files {
-        match tokio::fs::remove_file(&file).await {
+        match std::fs::remove_file(&file) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -295,6 +357,20 @@ pub(crate) async fn scan_cards(
     recursive: bool,
     note_hashes: &HashMap<VaultPath, u64>,
 ) -> Result<HashMap<VaultPath, ScannedCard>, FSError> {
+    let (workspace, subtree, note_hashes) =
+        (workspace_path.clone(), subtree.clone(), note_hashes.clone());
+    run_io("card scan", move || {
+        scan_cards_blocking(&workspace, &subtree, recursive, &note_hashes)
+    })
+    .await
+}
+
+fn scan_cards_blocking(
+    workspace_path: &SystemPath,
+    subtree: &VaultPath,
+    recursive: bool,
+    note_hashes: &HashMap<VaultPath, u64>,
+) -> Result<HashMap<VaultPath, ScannedCard>, FSError> {
     let cards_dir = cards_root().to_pathbuf(workspace_path.as_path());
     let start = cards_root()
         .append(&relative(subtree))
@@ -304,13 +380,14 @@ pub(crate) async fn scan_cards(
     let mut groups: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     let mut dirs = vec![start];
     while let Some(dir) = dirs.pop() {
-        let mut entries = match tokio::fs::read_dir(&dir).await {
+        let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(FSError::ReadFileError(e)),
         };
-        while let Some(entry) = entries.next_entry().await? {
-            let file_type = entry.file_type().await?;
+        for entry in entries {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
             let path = entry.path();
             if file_type.is_dir() {
                 if recursive {
@@ -337,17 +414,16 @@ pub(crate) async fn scan_cards(
         };
         let note_hash = note_hashes.get(&note).copied();
         let resolved = if files.len() == 1 && files[0] == base {
-            read_one(&base).await
+            read_one(&base)
         } else if let Some(note_hash) = note_hash {
-            resolve_conflict(&base, files, note_hash).await
+            resolve_conflict(&base, files, note_hash)
         } else {
             // A conflict for a note out of scope or gone: leave every file
             // as it is, and use the card's own file if there is one.
-            read_one(&base).await
+            read_one(&base)
         };
         if let Some((card, text)) = resolved {
-            let arrived = tokio::fs::metadata(&base)
-                .await
+            let arrived = std::fs::metadata(&base)
                 .ok()
                 .and_then(|m| crate::system::arrival_time(&m));
             cards.insert(
@@ -365,8 +441,8 @@ pub(crate) async fn scan_cards(
 }
 
 /// Reads and parses one card file, warning and giving `None` on failure.
-async fn read_one(file: &Path) -> Option<(CardFile, String)> {
-    let text = match tokio::fs::read_to_string(file).await {
+fn read_one(file: &Path) -> Option<(CardFile, String)> {
+    let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -388,7 +464,7 @@ async fn read_one(file: &Path) -> Option<(CardFile, String)> {
 /// note (`note_hash`), else the one with the later `generated_at`. The
 /// winner's text goes to `base`, and the other copies are removed. A copy
 /// that does not parse is left alone.
-async fn resolve_conflict(
+fn resolve_conflict(
     base: &Path,
     files: Vec<PathBuf>,
     note_hash: u64,
@@ -396,7 +472,7 @@ async fn resolve_conflict(
     let current = format_source_hash(note_hash);
     let mut parsed = Vec::with_capacity(files.len());
     for file in files {
-        if let Some((card, text)) = read_one(&file).await {
+        if let Some((card, text)) = read_one(&file) {
             parsed.push((file, card, text));
         }
     }
@@ -413,20 +489,20 @@ async fn resolve_conflict(
         .map(|(i, _)| i)?;
     let (winner_file, card, text) = parsed.swap_remove(winner);
     if winner_file != base {
-        if let Err(e) = tokio::fs::write(base, &text).await {
+        if let Err(e) = std::fs::write(base, &text) {
             warn!("Could not keep card {}: {e}", base.display());
             return Some((card, text));
         }
     }
     for (file, _, _) in parsed {
         if file != base {
-            if let Err(e) = tokio::fs::remove_file(&file).await {
+            if let Err(e) = std::fs::remove_file(&file) {
                 warn!("Could not remove card copy {}: {e}", file.display());
             }
         }
     }
     if winner_file != base {
-        if let Err(e) = tokio::fs::remove_file(&winner_file).await {
+        if let Err(e) = std::fs::remove_file(&winner_file) {
             warn!("Could not remove card copy {}: {e}", winner_file.display());
         }
     }

@@ -27,13 +27,7 @@ pub(crate) static RX_WIN_RESERVED: LazyLock<Regex> =
 /// supported platforms. Covers the path metacharacters (`\ / : * ? " < > |`),
 /// the markdown/link-hostile `[ ] ^ #`, and ASCII control characters. Callers
 /// in `nfs` replace such characters; the TUI rejects them.
-///
-/// ```
-/// use kimun_core::nfs::filename::is_disallowed_char;
-/// assert!(is_disallowed_char('/'));
-/// assert!(!is_disallowed_char('a'));
-/// ```
-pub fn is_disallowed_char(c: char) -> bool {
+pub(crate) fn is_disallowed_char(c: char) -> bool {
     let mut buf = [0u8; 4];
     RX_PATH_CHARS.is_match(c.encode_utf8(&mut buf))
 }
@@ -42,27 +36,14 @@ pub fn is_disallowed_char(c: char) -> bool {
 /// `COM1`–`COM9`, `LPT1`–`LPT9`, …), with or without an extension. The check is
 /// case-insensitive because Windows resolves these names regardless of case,
 /// and such a file would map to a device handle rather than a real file.
-///
-/// ```
-/// use kimun_core::nfs::filename::is_windows_reserved;
-/// assert!(is_windows_reserved("CON"));
-/// assert!(is_windows_reserved("nul.txt"));
-/// assert!(!is_windows_reserved("console"));
-/// ```
-pub fn is_windows_reserved(name: &str) -> bool {
+pub(crate) fn is_windows_reserved(name: &str) -> bool {
     RX_WIN_RESERVED.is_match(name)
 }
 
 /// Returns `true` if `name` begins with two or more dots (e.g. `..foo`). A
 /// single leading dot is allowed (it only marks the entry hidden); two or more
 /// risk being interpreted as parent-directory traversal.
-///
-/// ```
-/// use kimun_core::nfs::filename::has_invalid_leading_dots;
-/// assert!(has_invalid_leading_dots("..foo"));
-/// assert!(!has_invalid_leading_dots(".foo"));
-/// ```
-pub fn has_invalid_leading_dots(name: &str) -> bool {
+pub(crate) fn has_invalid_leading_dots(name: &str) -> bool {
     RX_PATH_NAME.is_match(name)
 }
 
@@ -80,7 +61,7 @@ const MAX_TITLE_NAME_LEN: usize = 30;
 
 /// Derives a filesystem-safe, extension-free note name from an arbitrary
 /// title (e.g. a saved ask question). The title is lowercased; disallowed
-/// characters (per [`is_disallowed_char`]) and whitespace collapse to a
+/// characters (per `is_disallowed_char`) and whitespace collapse to a
 /// single `-`; the result is trimmed of leading/trailing `-` and truncated
 /// to `MAX_TITLE_NAME_LEN` characters on a char boundary. An empty result
 /// falls back to `"answer"`. Callers are responsible for assembling this
@@ -135,17 +116,17 @@ pub fn note_name_from_title(title: &str) -> String {
 pub enum InvalidNameReason {
     /// The name is the empty string.
     Empty,
-    /// The name contains characters rejected by [`is_disallowed_char`]; the
+    /// The name contains characters rejected by `is_disallowed_char`; the
     /// vector lists each offending character, sorted and deduplicated.
     DisallowedChars(Vec<char>),
-    /// The name starts with two or more dots (see [`has_invalid_leading_dots`]).
+    /// The name starts with two or more dots (see `has_invalid_leading_dots`).
     LeadingDots,
     /// The name ends with a dot, which Windows silently strips.
     TrailingDot,
     /// The name has leading or trailing whitespace, also trimmed by some
     /// filesystems and a frequent source of silent collisions.
     LeadingOrTrailingWhitespace,
-    /// The name is a Windows reserved device name (see [`is_windows_reserved`]).
+    /// The name is a Windows reserved device name (see `is_windows_reserved`).
     ReservedWindowsName,
     /// The name exceeds the maximum allowed length.
     TooLong {
@@ -158,7 +139,7 @@ pub enum InvalidNameReason {
 
 /// The error returned by [`validate_filename`]: the rejected `name` together
 /// with every [`InvalidNameReason`] that applies to it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidFilenameError {
     /// The candidate name that failed validation.
     pub name: String,
@@ -259,6 +240,17 @@ pub fn validate_filename(name: &str) -> Result<(), InvalidFilenameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rule_primitives_judge_their_documented_examples() {
+        assert!(is_disallowed_char('/'));
+        assert!(!is_disallowed_char('a'));
+        assert!(is_windows_reserved("CON"));
+        assert!(is_windows_reserved("nul.txt"));
+        assert!(!is_windows_reserved("console"));
+        assert!(has_invalid_leading_dots("..foo"));
+        assert!(!has_invalid_leading_dots(".foo"));
+    }
 
     #[test]
     fn disallowed_chars_match_legacy_set() {

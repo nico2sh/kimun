@@ -10,7 +10,7 @@ use crate::note::{PropertyKind, PropertyValue};
 use crate::NoteVault;
 
 /// The source name of a journal note's date.
-pub const JOURNAL_DATE_SOURCE: &str = "journal";
+pub(crate) const JOURNAL_DATE_SOURCE: &str = "journal";
 
 /// One day a note carries, and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,7 +125,7 @@ mod tests {
 
     async fn vault_with_notes() -> (TempDir, NoteVault) {
         let dir = TempDir::new().unwrap();
-        let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+        let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
             .await
             .unwrap();
         vault
@@ -194,7 +194,7 @@ mod tests {
     #[tokio::test]
     async fn date_keys_omits_journal_when_no_journal_notes() {
         let dir = TempDir::new().unwrap();
-        let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+        let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
             .await
             .unwrap();
         vault
@@ -251,7 +251,7 @@ mod tests {
     #[tokio::test]
     async fn note_dates_use_the_same_key_form_as_date_keys() {
         let dir = TempDir::new().unwrap();
-        let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+        let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
             .await
             .unwrap();
         vault
@@ -277,7 +277,7 @@ mod tests {
     #[tokio::test]
     async fn has_journal_dates_is_false_without_journal_notes() {
         let dir = TempDir::new().unwrap();
-        let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+        let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
             .await
             .unwrap();
         vault.validate_and_init().await.unwrap();

@@ -1,6 +1,7 @@
 //! Restoring a note from the backup copy that [`super::backup_note`] wrote,
 //! and the file that keeps the record of the last confirmed Ask group.
 
+use crate::blocking_work::run_io;
 use crate::error::FSError;
 use crate::system::{self, path_to_string, SystemPath};
 
@@ -13,22 +14,28 @@ use super::{resolve_path_on_disk, BackupRef};
 /// reference can be restored again. A missing folder on the note's path is
 /// made again. A backup file that is gone (the 30-day purge took it) gives
 /// [`FSError::NoFileOrDirectoryFound`] naming that file.
-pub async fn restore_backup(workspace: &SystemPath, backup: &BackupRef) -> Result<(), FSError> {
+#[cfg(test)]
+pub(crate) async fn restore_backup(
+    workspace: &SystemPath,
+    backup: &BackupRef,
+) -> Result<(), FSError> {
     restore(workspace, backup, false).await
 }
 
 /// The text `backup` holds, read as UTF-8 with lossy replacement. A
 /// backup file that is gone gives [`FSError::NoFileOrDirectoryFound`].
 pub(crate) async fn read_backup_text(backup: &BackupRef) -> Result<String, FSError> {
-    match tokio::fs::read(backup.file.as_path()).await {
+    let file = backup.file.clone();
+    run_io("backup read", move || match std::fs::read(file.as_path()) {
         Ok(body) => Ok(String::from_utf8_lossy(&body).into_owned()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Err(FSError::NoFileOrDirectoryFound {
-                path: path_to_string(backup.file.as_path()),
+                path: path_to_string(file.as_path()),
             })
         }
         Err(e) => Err(FSError::ReadFileError(e)),
-    }
+    })
+    .await
 }
 
 /// [`restore_backup`] that first backs up the text the note holds now, when
@@ -47,23 +54,26 @@ async fn restore(
     backup: &BackupRef,
     save_current: bool,
 ) -> Result<(), FSError> {
-    let body = match tokio::fs::read(backup.file.as_path()).await {
-        Ok(body) => body,
+    let file = backup.file.clone();
+    let body = run_io("backup read", move || match std::fs::read(file.as_path()) {
+        Ok(body) => Ok(body),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(FSError::NoFileOrDirectoryFound {
-                path: path_to_string(backup.file.as_path()),
+            Err(FSError::NoFileOrDirectoryFound {
+                path: path_to_string(file.as_path()),
             })
         }
-        Err(e) => return Err(FSError::ReadFileError(e)),
-    };
+        Err(e) => Err(FSError::ReadFileError(e)),
+    })
+    .await?;
     if save_current {
         super::backup_note(workspace, &backup.note).await?;
     }
     let target = resolve_path_on_disk(workspace, &backup.note).await;
-    tokio::task::spawn_blocking(move || system::replace_atomically(&target, &body))
-        .await
-        .map_err(|e| FSError::ReadFileError(std::io::Error::other(e)))??;
-    Ok(())
+    run_io("note restore", move || {
+        system::replace_atomically(&target, &body)?;
+        Ok(())
+    })
+    .await
 }
 
 /// Where the record of the last confirmed Ask group is kept: one file per
@@ -74,11 +84,15 @@ fn group_record_path(workspace: &SystemPath) -> std::path::PathBuf {
 
 /// The stored text of the last group record, `None` when there is none.
 pub(crate) async fn read_group_record(workspace: &SystemPath) -> Result<Option<String>, FSError> {
-    match tokio::fs::read_to_string(group_record_path(workspace)).await {
-        Ok(body) => Ok(Some(body)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(FSError::ReadFileError(e)),
-    }
+    let path = group_record_path(workspace);
+    run_io("group record read", move || {
+        match std::fs::read_to_string(path) {
+            Ok(body) => Ok(Some(body)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(FSError::ReadFileError(e)),
+        }
+    })
+    .await
 }
 
 /// Replaces the stored group record with `body`, atomically, making
@@ -88,19 +102,24 @@ pub(crate) async fn write_group_record(
     body: String,
 ) -> Result<(), FSError> {
     let path = group_record_path(workspace);
-    tokio::task::spawn_blocking(move || system::replace_atomically(&path, body.as_bytes()))
-        .await
-        .map_err(|e| FSError::ReadFileError(std::io::Error::other(e)))??;
-    Ok(())
+    run_io("group record write", move || {
+        system::replace_atomically(&path, body.as_bytes())?;
+        Ok(())
+    })
+    .await
 }
 
 /// Removes the stored group record. No record is not an error.
 pub(crate) async fn remove_group_record(workspace: &SystemPath) -> Result<(), FSError> {
-    match tokio::fs::remove_file(group_record_path(workspace)).await {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(FSError::ReadFileError(e)),
-    }
+    let path = group_record_path(workspace);
+    run_io("group record removal", move || {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(FSError::ReadFileError(e)),
+        }
+    })
+    .await
 }
 
 #[cfg(test)]

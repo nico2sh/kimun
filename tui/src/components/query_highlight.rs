@@ -2,14 +2,14 @@
 //! onto theme roles. Reused by every query input — the FIND drawer and the
 //! telescope modal — so the coloring rules live exactly once.
 //!
-//! Core ([`kimun_core::query_token_spans`], over the query lexer) owns
+//! Core ([`kimun_core::toolkit::query_token_spans`], over the query lexer) owns
 //! tokenization; this module only assigns styles, plus two presentation-layer
 //! overlays the core grammar doesn't know: `{variable}` placeholders and the
 //! leading `?` saved-search sigil. The toolkit-free query helpers
 //! ([`emphasis_needles`], [`error_reason`]) live in [`crate::logic::query`]
 //! (re-exported here).
 
-use kimun_core::QueryTokenClass;
+use kimun_core::toolkit::QueryTokenClass;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -53,7 +53,7 @@ pub fn highlight_line(query: &str, theme: &Theme, base: Style) -> Line<'static> 
         return Line::from(spans);
     }
 
-    let token_spans = kimun_core::query_token_spans(query);
+    let token_spans = kimun_core::toolkit::query_token_spans(query);
     let mut spans: Vec<Span<'static>> = Vec::with_capacity(token_spans.len() * 2 + 1);
     let mut pos = 0usize;
     for ts in token_spans {

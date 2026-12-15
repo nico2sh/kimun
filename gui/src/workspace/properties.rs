@@ -45,8 +45,9 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::scan::LinkSpanKind;
-use kimun_core::note::{PropertyEntry, PropertyKind, PropertyValue, wikilink_target_spans};
+use kimun_core::note::{PropertyEntry, PropertyKind, PropertyValue};
+use kimun_core::toolkit::scan::LinkSpanKind;
+use kimun_core::toolkit::wikilink_target_spans;
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::{AppTx, OverlayData};
@@ -111,8 +112,6 @@ pub(crate) fn suggestion_id(key: &str) -> SharedString {
 /// The open was refused: the open note could not be flushed first (the
 /// TUI's words).
 pub(crate) const REFUSED: &str = "save failed — properties not opened";
-/// A reload found unsaved typing and kept it (the TUI's words).
-pub(crate) const KEPT_DIRTY: &str = "properties changed on disk — reopen the note to see them";
 /// A reload's read failed: the buffer still holds the old text (the TUI's
 /// words).
 pub(crate) const RELOAD_FAILED: &str = "reload failed — reopen the note before editing";
@@ -1597,9 +1596,12 @@ impl Workspace {
         let problem = self.flush_failure_in(group, &outcome, cx);
         self.restart_tick_unless_read_only_in(group);
         self.block_input_in(group, false, cx);
-        if let Some(problem) = problem {
-            tracing::warn!("properties of {path} not opened: {problem}");
-            self.flash_error(REFUSED, cx);
+        if let Some(failure) = problem {
+            // A save conflict asks instead of the refusal's flash.
+            if let Some(problem) = self.problem_unless_conflict(group, failure, cx) {
+                tracing::warn!("properties of {path} not opened: {problem}");
+                self.flash_error(REFUSED, cx);
+            }
         } else if self.host_in(group).is_some_and(|h| h.is_open_wanted()) {
             // Another note was asked for meanwhile: it opens instead.
         } else if !modal::dialog_open(window, cx) {
@@ -1747,8 +1749,9 @@ impl Workspace {
 
     /// `NoteReloadFromDisk`: a property write changed `path` on disk. The
     /// open note's clean buffer takes the disk text (clean, so no save
-    /// writes the old frontmatter back); unsaved typing wins and is kept,
-    /// with a flash. Independent of the dialog, which may be gone.
+    /// writes the old frontmatter back); unsaved typing is kept, and a save
+    /// of it meets the write and opens the conflict modal. Independent of
+    /// the dialog, which may be gone.
     pub(crate) fn reload_from_disk(&mut self, path: VaultPath, cx: &mut Context<Self>) {
         // The group whose session is on the note, in any tab.
         let group = self
@@ -1766,7 +1769,17 @@ impl Workspace {
         {
             ReloadStep::NotOpen => {}
             ReloadStep::KeptDirty => {
-                self.flash_error(KEPT_DIRTY, cx);
+                // The write is an outside change (ADR 0091, rule 12): a save
+                // runs at once, refuses, and the conflict modal asks. Not
+                // `autosave_in`: the write may still hold the note, and the
+                // checked save cannot overwrite it.
+                if self.can_save_in(group)
+                    && let Some(tx) = self.tx.clone()
+                    && let Some((editor, host)) = self.editor_and_host_in(group)
+                {
+                    host.session
+                        .spawn_autosave(Some(&editor.read(cx).editor), &tx);
+                }
                 self.refresh_note_properties_in(group);
             }
             ReloadStep::Read(read) => {

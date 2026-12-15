@@ -21,7 +21,7 @@ async fn saving_a_crlf_note_indexes_the_hash_the_scan_will_compute() {
         .await
         .unwrap();
 
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     let path = VaultPath::note_path_from("note.md");

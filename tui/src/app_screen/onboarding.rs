@@ -714,14 +714,12 @@ impl OnboardingScreen {
             let s = self.settings.read().expect("settings lock poisoned");
             let current = s.current_workspace_name().unwrap_or_default();
             let mut items: Vec<ListItem> = Vec::new();
-            if let Some(wc) = s.workspace_config.as_ref() {
-                for (name, entry) in &wc.workspaces {
-                    let marker = if *name == current { "●" } else { " " };
-                    items.push(ListItem::new(format!(
-                        " {marker} {name}  —  {}",
-                        entry.effective_path().display()
-                    )));
-                }
+            for (name, entry) in s.registry().entries() {
+                let marker = if name == current { "●" } else { " " };
+                items.push(ListItem::new(format!(
+                    " {marker} {name}  —  {}",
+                    entry.effective_path().display()
+                )));
             }
             drop(s);
             f.render_widget(List::new(items).style(self.theme.base_style()), rows[1]);
@@ -1061,11 +1059,9 @@ mod tests {
         use crate::settings::workspace_config::WorkspaceConfig;
         let mut s = AppSettings::default();
         let mut wc = WorkspaceConfig::new_empty();
-        wc.add_workspace(
-            "notes".to_string(),
-            std::env::temp_dir().join("kimun_onb_ws"),
-        )
-        .unwrap();
+        wc.registry
+            .add("notes", std::env::temp_dir().join("kimun_onb_ws"))
+            .unwrap();
         s.workspace_config = Some(wc);
         Arc::new(RwLock::new(s))
     }
@@ -1546,12 +1542,20 @@ mod tests {
         // first_run is true, but registering another "notes" must fail.
         let shared = {
             use crate::settings::workspace_config::WorkspaceConfig;
+            use kimun_core::workspace::WorkspaceRegistry;
             let mut s = AppSettings::default();
+            s.config_file = Some(tmp.join("config.toml"));
+            let mut added = WorkspaceRegistry::new();
+            added.add("notes", tmp.join("other")).unwrap();
+            let entries = added
+                .entries()
+                .map(|(name, entry)| (name.to_string(), entry.clone()))
+                .collect();
             let mut wc = WorkspaceConfig::new_empty();
-            wc.add_workspace("notes".to_string(), tmp.join("other"))
-                .unwrap();
-            wc.global.current_workspace = String::new();
+            wc.registry = WorkspaceRegistry::from_parts(String::new(), entries);
             s.workspace_config = Some(wc);
+            // On disk too: the registry change reads the file.
+            s.save_to_disk().unwrap();
             Arc::new(RwLock::new(s))
         };
         let (tx, _rx) = unbounded_channel();

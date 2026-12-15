@@ -68,7 +68,7 @@ pub struct NoteFacets {
 ///
 /// ```
 /// use kimun_core::nfs::VaultPath;
-/// use kimun_core::note::{note_facets, select_blocks, Facet, FacetKind};
+/// use kimun_core::toolkit::{note_facets, select_blocks, Facet, FacetKind};
 ///
 /// let text = "## Trip\n- Book hotel #travel\n  - check dates\n- Buy tickets\n  - #travel flight\n";
 /// let facets = note_facets(text, &VaultPath::new("/trip.md"));

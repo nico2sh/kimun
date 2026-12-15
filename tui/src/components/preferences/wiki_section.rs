@@ -23,8 +23,8 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use kimun_core::IndexFile;
 use kimun_core::system::SystemPath;
+use kimun_core::workspace::Workspace;
 
 use crate::components::Component;
 use crate::components::event_state::EventState;
@@ -146,8 +146,9 @@ enum Outcome {
     Failed(String),
 }
 
-/// The vault folder and index file a read or apply runs on.
-type Target = (SystemPath, Option<IndexFile>);
+/// The workspace and the cache directory its index lives in, which a read or
+/// apply runs on.
+type Target = (Workspace, SystemPath);
 
 pub struct WikiSection {
     inputs: [SingleLineInput; 5],
@@ -209,7 +210,7 @@ impl WikiSection {
     }
 
     fn workspace(&self) -> Option<&SystemPath> {
-        self.target.as_ref().map(|(w, _)| w)
+        self.target.as_ref().map(|(w, _)| w.root())
     }
 
     // ---- the vault ----------------------------------------------------------
@@ -219,7 +220,7 @@ impl WikiSection {
     /// shows. If the user typed something and did not apply it, and the vault
     /// is the same, the typed text stays.
     pub fn enter(&mut self, target: Option<Target>, tx: &AppTx) {
-        let same = target.as_ref().map(|(w, _)| w) == self.workspace();
+        let same = target.as_ref().map(|(w, _)| w.root()) == self.workspace();
         if same && self.settings.is_edited() {
             self.target = target;
             return;
@@ -234,7 +235,7 @@ impl WikiSection {
     /// Read the declaration of `target` off the UI thread. Without a vault
     /// the section shows the "no vault" state.
     fn reload(&mut self, target: Option<Target>, tx: &AppTx) {
-        let Some((workspace, cache)) = target.clone() else {
+        let Some((workspace, cache_dir)) = target.clone() else {
             self.target = None;
             self.loading = false;
             self.loaded = None;
@@ -246,8 +247,8 @@ impl WikiSection {
         self.loading = true;
         let tx = tx.clone();
         tokio::spawn(async move {
-            let ran_on = workspace.clone();
-            let loaded = match tokio::spawn(wiki_settings::load(workspace, cache)).await {
+            let ran_on = workspace.root().clone();
+            let loaded = match tokio::spawn(wiki_settings::load(workspace, cache_dir)).await {
                 Ok(loaded) => loaded,
                 Err(e) => Loaded {
                     state: WikiState::Broken(e.to_string()),
@@ -312,7 +313,7 @@ impl WikiSection {
         if self.off() || !self.settings.can_apply() {
             return;
         }
-        let Some((workspace, cache)) = self.target.clone() else {
+        let Some((workspace, cache_dir)) = self.target.clone() else {
             return;
         };
         let Ok(declaration) = self.settings.declaration() else {
@@ -325,9 +326,9 @@ impl WikiSection {
         self.focus = BUTTON;
         let tx = tx.clone();
         tokio::spawn(async move {
-            let ran_on = workspace.clone();
+            let ran_on = workspace.root().clone();
             let result =
-                match tokio::spawn(wiki_settings::apply(workspace, cache, declaration)).await {
+                match tokio::spawn(wiki_settings::apply(workspace, cache_dir, declaration)).await {
                     Ok(result) => result.map(|report| wiki_settings::report_lines(&report)),
                     Err(e) => Err(e.to_string()),
                 };
@@ -728,7 +729,7 @@ mod tests {
     }
 
     fn target(dir: &TempDir) -> Option<Target> {
-        Some((ws(dir), None))
+        Some((Workspace::new("test", ws(dir)), ws(dir)))
     }
 
     /// A vault in each state: not a wiki, a wiki, and a broken declaration.
@@ -738,7 +739,9 @@ mod tests {
 
     async fn a_wiki() -> TempDir {
         let dir = TempDir::new().unwrap();
-        wiki_settings::setup_defaults(ws(&dir), None).await.unwrap();
+        wiki_settings::setup_defaults(Workspace::new("test", ws(&dir)), ws(&dir))
+            .await
+            .unwrap();
         dir
     }
 
@@ -951,7 +954,7 @@ mod tests {
         let dir = not_a_wiki();
         let other = a_wiki().await;
         let (mut s, tx, _rx) = opened(Some(&dir)).await;
-        let loaded = wiki_settings::load(ws(&other), None).await;
+        let loaded = wiki_settings::load(Workspace::new("test", ws(&other)), ws(&other)).await;
         s.on_loaded(&ws(&other), loaded);
         assert_eq!(s.settings().state(), &WikiState::NotAWiki);
 
@@ -1048,7 +1051,9 @@ mod tests {
     async fn a_clean_section_reads_again_when_it_opens() {
         let dir = not_a_wiki();
         let (mut s, tx, mut rx) = opened(Some(&dir)).await;
-        wiki_settings::setup_defaults(ws(&dir), None).await.unwrap();
+        wiki_settings::setup_defaults(Workspace::new("test", ws(&dir)), ws(&dir))
+            .await
+            .unwrap();
         s.enter(target(&dir), &tx);
         deliver_load(&mut s, &mut rx).await;
         assert!(matches!(s.settings().state(), WikiState::Wiki(_)));

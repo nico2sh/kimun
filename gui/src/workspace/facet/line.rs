@@ -51,7 +51,7 @@ use gpui_kit::{
     Anchor, AnyElement, App, ClickEvent, Context, Div, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, div,
 };
-use kimun_core::note::{Facet, FacetKind};
+use kimun_core::toolkit::{Facet, FacetKind};
 use kimun_notes::logic::facet_bar::{KindCounts, Pill};
 use kimun_notes::settings::themes::Theme;
 

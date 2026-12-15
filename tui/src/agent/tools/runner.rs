@@ -1219,16 +1219,23 @@ fn snippet(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// A person-edited test vault config with its index inside the folder (these
+    /// modules cannot name `crate::test_support`).
+    fn test_config(root: kimun_core::SystemPath) -> kimun_core::VaultConfig {
+        let index = kimun_core::IndexFile::at(root.join("kimun.sqlite"));
+        kimun_core::VaultConfig::new(root, index, kimun_core::EditOrigin::Person)
+    }
     use super::*;
     use crate::agent::catalogue::CATALOGUE_TOOL;
-    use kimun_core::{EntityKind, NoteType, SystemPath, VaultConfig};
+    use kimun_core::{EntityKind, NoteType, SystemPath};
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
     async fn vault() -> (TempDir, NoteVault) {
         let dir = TempDir::new().unwrap();
         let root = SystemPath::try_absolute(dir.path()).unwrap();
-        let vault = NoteVault::new(VaultConfig::new(root)).await.unwrap();
+        let vault = NoteVault::new(test_config(root)).await.unwrap();
         (dir, vault)
     }
 
@@ -1397,7 +1404,7 @@ mod tests {
             .unwrap();
         drop(vault);
         let root = SystemPath::try_absolute(d.path()).unwrap();
-        let vault = NoteVault::new(VaultConfig::new(root)).await.unwrap();
+        let vault = NoteVault::new(test_config(root)).await.unwrap();
         let page = VaultPath::new("wiki/w.md");
         note(&vault, "wiki/w.md", "---\ntype: Topic\n---\n# W\nbees\n").await;
         // An Ask action stamps the page with the hash of its body.
@@ -1589,7 +1596,7 @@ mod tests {
         // The index learns the wiki layout when the vault opens.
         drop(vault);
         let root = SystemPath::try_absolute(d.path()).unwrap();
-        let vault = NoteVault::new(VaultConfig::new(root)).await.unwrap();
+        let vault = NoteVault::new(test_config(root)).await.unwrap();
         note(
             &vault,
             "wiki/w.md",
@@ -1615,7 +1622,7 @@ mod tests {
         // The index learns the wiki layout when the vault opens.
         drop(vault);
         let root = SystemPath::try_absolute(d.path()).unwrap();
-        let vault = NoteVault::new(VaultConfig::new(root)).await.unwrap();
+        let vault = NoteVault::new(test_config(root)).await.unwrap();
         // Wiki init made the index and log notes, so the test overwrites them.
         for (path, text) in [
             ("wiki/index.md", "# Index\nkafka index entry\n"),
