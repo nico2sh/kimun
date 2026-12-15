@@ -26,6 +26,12 @@ pub(super) const HEIGHT: f32 = 480.;
 pub(super) const EDGE: f32 = super::tree_view::TREE_MARGIN_PX;
 /// The tree's height in a window [`HEIGHT`] tall.
 pub(super) const TREE_HEIGHT: f32 = HEIGHT - 2. * EDGE;
+/// The px leaves share across a 1000 px window with `gaps` 1 px gaps
+/// between them: less the rail (at the default 16 px rem) and the tree's
+/// margin on both sides.
+pub(super) const fn leaves_px(gaps: f32) -> f32 {
+    1000. - shell_layout::RAIL_REMS * 16. - 2. * EDGE - gaps
+}
 /// The left slot in the default layout, showing FILES.
 const FILES_SLOT: &str = "slot-files";
 
@@ -327,7 +333,7 @@ fn the_toggle_gives_the_slot_width_to_the_editor(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(close(
             window.find(FILES_SLOT).bounds().size.width,
-            947.0 * 0.25
+            leaves_px(1.) * 0.25
         ));
         assert_eq!(shell.focused(cx), Panel::Drawer(Side::Left));
         assert_eq!(window.find(FILES_SLOT).focused(), Some(true));

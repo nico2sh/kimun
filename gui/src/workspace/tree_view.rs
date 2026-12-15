@@ -139,8 +139,9 @@ pub(crate) fn group_divider_id(n: usize) -> SharedString {
 /// Window background around each leaf's border. Two leaves side by side
 /// show both margins and the [`GAP`] between them, so this is half the
 /// space a leaf keeps from the window's edge; [`TREE_MARGIN`] is the other
-/// half there.
-pub(super) const LEAF_MARGIN: Pixels = px(2.);
+/// half there. The same value as [`TREE_MARGIN`] by construction, so the
+/// two spacings cannot drift apart.
+pub(super) const LEAF_MARGIN: Pixels = TREE_MARGIN;
 
 /// Window background around the whole layout tree, inside the rail and
 /// under the title bar. With [`LEAF_MARGIN`] it makes a leaf's distance

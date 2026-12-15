@@ -15,7 +15,9 @@ use kimun_notes::logic::view_registry;
 use kimun_notes::settings::gui::GuiSettings;
 
 use super::start_tests::chords;
-use super::tests::{EDGE, HEIGHT, Shell, TREE_HEIGHT, close, gui, open_shell, saved, temp_config};
+use super::tests::{
+    EDGE, HEIGHT, Shell, TREE_HEIGHT, close, gui, leaves_px, open_shell, saved, temp_config,
+};
 use super::{LayoutStore, rail_cell_id, slot_id};
 use crate::shell_tree;
 
@@ -118,7 +120,7 @@ fn default_window_has_left_files_slot_editor_and_empty_right_slot(cx: &mut TestA
         assert!(close(files.size.height, TREE_HEIGHT));
         // 0.2 : 0.6 of the 948px right of the rail, the empty right
         // slot's share given back.
-        assert!(close(files.size.width, 947. * 0.25), "{files:?}");
+        assert!(close(files.size.width, leaves_px(1.) * 0.25), "{files:?}");
         assert_eq!(window.find("slot-files").label(), Some("Files"));
     })
     .unwrap();
@@ -1100,9 +1102,9 @@ fn dragging_a_divider_changes_the_two_neighbours_only(cx: &mut TestAppContext) {
         let files = width(window, slot_id(DrawerView::Files));
         let editor = f32::from(window.find("editor-panel").bounds().size.width);
         let outline = width(window, slot_id(DrawerView::Outline));
-        // 0.2 : 0.6 : 0.2 of the 946px left by the rail, the tree's
+        // 0.2 : 0.6 : 0.2 of the px left by the rail, the tree's
         // margin and two gaps.
-        assert!((files - 946. * 0.2).abs() < 0.5, "{files}");
+        assert!((files - leaves_px(2.) * 0.2).abs() < 0.5, "{files}");
         assert!(window.try_find("divider-slot-0").is_some());
         let from = window.find("divider-slot-0").bounds().center();
         window.drag(
@@ -1125,7 +1127,13 @@ fn dragging_a_divider_changes_the_two_neighbours_only(cx: &mut TestAppContext) {
         assert_eq!(w.len(), 3);
         assert!(near(w[0] + w[1], 0.8), "{w:?}");
         assert!(near(w[2], 0.2), "{w:?}");
-        assert!(near(w[0], (946. * 0.2 + 100.) / 946.), "{w:?}");
+        assert!(
+            near(
+                w[0],
+                f64::from((leaves_px(2.) * 0.2 + 100.) / leaves_px(2.))
+            ),
+            "{w:?}"
+        );
         assert!(!shell.workspace.read(cx).resizing);
     })
     .unwrap();
@@ -1159,7 +1167,10 @@ fn restart_restores_dragged_weights_and_placements(cx: &mut TestAppContext) {
             f32::from(window.find(slot_id(DrawerView::Find)).bounds().size.width)
         })
         .unwrap();
-    assert!((before - (947. * 0.25 + 150.)).abs() < 1.0, "{before}");
+    assert!(
+        (before - (leaves_px(1.) * 0.25 + 150.)).abs() < 1.0,
+        "{before}"
+    );
     let again = open_shell(cx, 1000., &saved(&path), "", false, LayoutStore::Off);
     cx.update_window(again.handle, |_, window, cx| {
         window.render_frame(cx);
@@ -1201,20 +1212,20 @@ fn grow_and_shrink_resize_the_focused_leaf(cx: &mut TestAppContext) {
             f32::from(window.find(slot_id(DrawerView::Files)).bounds().size.width)
         };
         window.render_frame(cx);
-        // FILES: 0.25 of the pair (FILES + editor, 947px).
+        // FILES: 0.25 of the pair (FILES + editor, one gap).
         window.press("alt-left", cx);
         window.render_frame(cx);
         assert_eq!(shell.focused(cx), Panel::Drawer(Side::Left));
         leader(window, "l", cx);
         assert!(
-            (files(window) - 947. * 0.30).abs() < 0.5,
+            (files(window) - leaves_px(1.) * 0.30).abs() < 0.5,
             "{}",
             files(window)
         );
         assert!(near(top_weights(&saved_tree(&path))[0], 0.8 * 0.30));
         leader(window, "h", cx);
         assert!(
-            (files(window) - 947. * 0.25).abs() < 0.5,
+            (files(window) - leaves_px(1.) * 0.25).abs() < 0.5,
             "{}",
             files(window)
         );
@@ -1226,7 +1237,7 @@ fn grow_and_shrink_resize_the_focused_leaf(cx: &mut TestAppContext) {
         assert_eq!(shell.focused(cx), Panel::Editor);
         leader(window, "l", cx);
         assert!(
-            (files(window) - 947. * 0.20).abs() < 0.5,
+            (files(window) - leaves_px(1.) * 0.20).abs() < 0.5,
             "{}",
             files(window)
         );
@@ -1517,7 +1528,10 @@ fn a_divider_move_does_not_save_until_the_drag_ends(cx: &mut TestAppContext) {
         assert!(!shell.workspace.read(cx).resizing);
         let w = top_weights(&saved_tree(&path));
         assert!(
-            near(w[0], 0.8 * (f64::from(files.size.width) + 50.) / 947.),
+            near(
+                w[0],
+                0.8 * (f64::from(files.size.width) + 50.) / f64::from(leaves_px(1.))
+            ),
             "{w:?}"
         );
     })
