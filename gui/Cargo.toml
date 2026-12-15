@@ -17,7 +17,7 @@ fake-update = ["kimun-notes/scripted-updates"]
 chrono = { workspace = true }
 kimun-notes = { path = "../tui" }
 kimun_core = { path = "../core", features = ["toolkit"] }
-gpui-kit = "0.12.0"
+gpui-kit = "1.0.0"
 open = "5"
 tokio = { workspace = true }
 toml = { workspace = true }
@@ -50,13 +50,13 @@ winresource = "0.1"
 [dev-dependencies]
 kimun-notes = { path = "../tui", features = ["scripted-updates", "test-support"] }
 async-trait = "0.1"
-gpui-kit = { version = "0.12.0", features = ["test-support"] }
+gpui-kit = { version = "1.0.0", features = ["test-support"] }
 tempfile = "3"
 # The arguments of the scripted model's tool calls in the Ask tests.
 serde_json = "1.0"
 
 # A real text system for the UI font's tests (`ui_font`): Linux's
 # cosmic-text backend, built without system fonts. Already in the tree
-# through `gpui-pre-linux`; the same pinned version.
+# through `gpui_platform_linux`; the same pinned version.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-gpui-pre-wgpu = "=0.3.15"
+gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }

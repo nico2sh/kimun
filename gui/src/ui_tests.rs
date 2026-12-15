@@ -35,24 +35,21 @@ fn open_with(
         keymap::init(cx, Keymap::defaults(Platform::LinuxWindows));
     });
     let text = text.to_string();
-    cx.update(|cx| {
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(640.), px(480.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let view = cx.new(|cx| EditorView::new(Some(text), vim, cx));
-                window.focus(&view.read(cx).focus_handle(cx), cx);
-                view
-            },
-        )
-        .expect("open test window")
-    })
+    crate::test_window::open(
+        cx,
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Default::default(),
+                size(px(640.), px(480.)),
+            ))),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let view = cx.new(|cx| EditorView::new(Some(text), vim, cx));
+            window.focus(&view.read(cx).focus_handle(cx), cx);
+            view
+        },
+    )
 }
 
 fn text(view: &Entity<EditorView>, cx: &mut gpui_kit::App) -> String {
@@ -776,24 +773,21 @@ fn open_spy_with(
         keymap::init(cx, Keymap::defaults(Platform::LinuxWindows));
     });
     let text = text.to_string();
-    cx.update(|cx| {
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(640.), px(480.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let editor = cx.new(|cx| EditorView::new(Some(text), vim, cx));
-                window.focus(&editor.read(cx).focus_handle(cx), cx);
-                cx.new(|_| KeySpy { editor, bubbled: 0 })
-            },
-        )
-    })
-    .expect("open test window")
+    crate::test_window::open(
+        cx,
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Default::default(),
+                size(px(640.), px(480.)),
+            ))),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let editor = cx.new(|cx| EditorView::new(Some(text), vim, cx));
+            window.focus(&editor.read(cx).focus_handle(cx), cx);
+            cx.new(|_| KeySpy { editor, bubbled: 0 })
+        },
+    )
 }
 
 #[gpui_kit::test]
@@ -2084,9 +2078,11 @@ fn open_read_only(
     let text = text.to_string();
     let events = Events::default();
     let sink = events.clone();
-    let (handle, view, sub) = cx.update(|cx| {
-        let mut sub = None;
-        let (handle, view) = gpui_kit::open_window(
+    let (handle, view, sub) = {
+        let sub = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = sub.clone();
+        let (handle, view) = crate::test_window::open(
+            cx,
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     Default::default(),
@@ -2094,19 +2090,18 @@ fn open_read_only(
                 ))),
                 ..Default::default()
             },
-            cx,
-            |window, cx| {
+            move |window, cx| {
                 let view = cx.new(|cx| EditorView::new_read_only_on(&text, tx, cx));
                 window.focus(&view.read(cx).focus_handle(cx), cx);
-                sub = Some(cx.subscribe(&view, move |_, event, _| {
+                *slot.borrow_mut() = Some(cx.subscribe(&view, move |_, event, _| {
                     sink.borrow_mut().push(event.clone());
                 }));
                 view
             },
-        )
-        .expect("open test window");
-        (handle, view, sub.unwrap())
-    });
+        );
+        let sub = sub.borrow_mut().take().unwrap();
+        (handle, view, sub)
+    };
     (handle, view, rx, events, sub)
 }
 
@@ -2193,9 +2188,11 @@ fn a_normal_editor_click_on_a_tag_only_places_the_caret(cx: &mut TestAppContext)
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let events = Events::default();
     let sink = events.clone();
-    let (handle, view, _sub) = cx.update(|cx| {
-        let mut sub = None;
-        let (handle, view) = gpui_kit::open_window(
+    let (handle, view, _sub) = {
+        let sub = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = sub.clone();
+        let (handle, view) = crate::test_window::open(
+            cx,
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     Default::default(),
@@ -2203,23 +2200,22 @@ fn a_normal_editor_click_on_a_tag_only_places_the_caret(cx: &mut TestAppContext)
                 ))),
                 ..Default::default()
             },
-            cx,
-            |window, cx| {
+            move |window, cx| {
                 let view = cx.new(|cx| {
                     let mut view = EditorView::on_channel(false, tx, cx);
                     view.editor.set_text("see #idea here".to_string());
                     view
                 });
                 window.focus(&view.read(cx).focus_handle(cx), cx);
-                sub = Some(cx.subscribe(&view, move |_, event, _| {
+                *slot.borrow_mut() = Some(cx.subscribe(&view, move |_, event, _| {
                     sink.borrow_mut().push(event.clone());
                 }));
                 view
             },
-        )
-        .expect("open test window");
-        (handle, view, sub.unwrap())
-    });
+        );
+        let sub = sub.borrow_mut().take().unwrap();
+        (handle, view, sub)
+    };
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let at = cell_center(&view, 6, 0, cx);
@@ -2414,9 +2410,11 @@ fn open_editing(
     let text = text.to_string();
     let events = Events::default();
     let sink = events.clone();
-    let (handle, view, sub) = cx.update(|cx| {
-        let mut sub = None;
-        let (handle, view) = gpui_kit::open_window(
+    let (handle, view, sub) = {
+        let sub = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = sub.clone();
+        let (handle, view) = crate::test_window::open(
+            cx,
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     Default::default(),
@@ -2424,23 +2422,22 @@ fn open_editing(
                 ))),
                 ..Default::default()
             },
-            cx,
-            |window, cx| {
+            move |window, cx| {
                 let view = cx.new(|cx| {
                     let mut view = EditorView::on_channel(false, tx, cx);
                     view.editor.set_text(text);
                     view
                 });
                 window.focus(&view.read(cx).focus_handle(cx), cx);
-                sub = Some(cx.subscribe(&view, move |_, event, _| {
+                *slot.borrow_mut() = Some(cx.subscribe(&view, move |_, event, _| {
                     sink.borrow_mut().push(event.clone());
                 }));
                 view
             },
-        )
-        .expect("open test window");
-        (handle, view, sub.unwrap())
-    });
+        );
+        let sub = sub.borrow_mut().take().unwrap();
+        (handle, view, sub)
+    };
     (handle, view, rx, events, sub)
 }
 

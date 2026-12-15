@@ -294,13 +294,10 @@ fn the_back_to_ask_segment_has_its_label_and_name(cx: &mut TestAppContext) {
     use crate::status_row::{BACK_TO_ASK, BACK_TO_ASK_ID, BACK_TO_ASK_NAME, ZOOM_RESTORE_ID};
     cx.update(gpui_kit::init);
     let draw = |cx: &mut TestAppContext, zoom: bool, back_to_ask: bool| {
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
-                    cx.new(|_| FooterProbe { zoom, back_to_ask })
-                })
-            })
-            .expect("open the footer window");
+        let (handle, _) =
+            crate::test_window::open(cx, gpui_kit::WindowOptions::default(), move |_, cx| {
+                cx.new(|_| FooterProbe { zoom, back_to_ask })
+            });
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let button = window

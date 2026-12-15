@@ -83,25 +83,22 @@ fn open(
     });
     let layout =
         crate::shell_tree::restore(&GuiSettings::default(), crate::shell_tree::RESTORE_CAPS);
-    let (handle, workspace) = cx
-        .update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                let editor = cx.new(|cx| EditorView::on_channel(false, tx.clone(), cx));
-                let workspace = cx.new(|cx| {
-                    let mut workspace =
-                        Workspace::new(editor, Theme::default(), layout, store, window, cx);
-                    workspace.start(start, settings, tx, rx, window, cx);
-                    workspace
-                });
-                workspace.update(cx, |w, cx| {
-                    w.apply_focus(window, cx);
-                    w.guard_close(window, cx);
-                });
+    let (handle, workspace) =
+        crate::test_window::open(cx, WindowOptions::default(), move |window, cx| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let editor = cx.new(|cx| EditorView::on_channel(false, tx.clone(), cx));
+            let workspace = cx.new(|cx| {
+                let mut workspace =
+                    Workspace::new(editor, Theme::default(), layout, store, window, cx);
+                workspace.start(start, settings, tx, rx, window, cx);
                 workspace
-            })
-        })
-        .expect("open test window");
+            });
+            workspace.update(cx, |w, cx| {
+                w.apply_focus(window, cx);
+                w.guard_close(window, cx);
+            });
+            workspace
+        });
     Started { handle, workspace }
 }
 

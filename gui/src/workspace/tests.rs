@@ -156,28 +156,23 @@ pub(super) fn open_shell_layout(
         cx.set_reduce_motion(reduce);
     });
     let text = text.to_string();
-    let (handle, workspace) = cx
-        .update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        Default::default(),
-                        size(px(width), px(HEIGHT)),
-                    ))),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    let editor = cx.new(|cx| EditorView::new(Some(text), vim, cx));
-                    let workspace = cx.new(|cx| {
-                        Workspace::new(editor, Theme::default(), layout, store, window, cx)
-                    });
-                    workspace.update(cx, |w, cx| w.apply_focus(window, cx));
-                    workspace
-                },
-            )
-        })
-        .expect("open test window");
+    let (handle, workspace) = crate::test_window::open(
+        cx,
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Default::default(),
+                size(px(width), px(HEIGHT)),
+            ))),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let editor = cx.new(|cx| EditorView::new(Some(text), vim, cx));
+            let workspace =
+                cx.new(|cx| Workspace::new(editor, Theme::default(), layout, store, window, cx));
+            workspace.update(cx, |w, cx| w.apply_focus(window, cx));
+            workspace
+        },
+    );
     Shell { handle, workspace }
 }
 

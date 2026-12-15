@@ -118,11 +118,8 @@ mod tests {
             plain: plain.clone(),
             covered: covered.clone(),
         };
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| probe))
-            })
-            .expect("open the probe window");
+        let (handle, _) =
+            crate::test_window::open(cx, WindowOptions::default(), move |_, cx| cx.new(|_| probe));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.click("plain", cx);
@@ -193,11 +190,8 @@ mod tests {
             resting: resting.clone(),
             moving: moving.clone(),
         };
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| probe))
-            })
-            .expect("open the probe window");
+        let (handle, _) =
+            crate::test_window::open(cx, WindowOptions::default(), move |_, cx| cx.new(|_| probe));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.click("always", cx);

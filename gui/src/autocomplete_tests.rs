@@ -44,24 +44,21 @@ fn open(cx: &mut TestAppContext, rt: &Runtime, vim: bool) -> (AnyWindowHandle, E
         editor_view::init(cx);
         keymap::init(cx, Keymap::defaults(Platform::LinuxWindows));
     });
-    let (handle, view) = cx.update(|cx| {
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(640.), px(480.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let view = cx.new(|cx| EditorView::new(None, vim, cx));
-                window.focus(&view.read(cx).focus_handle(cx), cx);
-                view
-            },
-        )
-        .expect("open test window")
-    });
+    let (handle, view) = crate::test_window::open(
+        cx,
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Default::default(),
+                size(px(640.), px(480.)),
+            ))),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let view = cx.new(|cx| EditorView::new(None, vim, cx));
+            window.focus(&view.read(cx).focus_handle(cx), cx);
+            view
+        },
+    );
     cx.update(|cx| {
         view.update(cx, |view, _| {
             view.set_suggestions(Some(Arc::new(VaultSuggestions { vault })));

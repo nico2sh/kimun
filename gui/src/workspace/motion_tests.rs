@@ -95,11 +95,8 @@ impl Rig {
             present: present.clone(),
             out: out.clone(),
         };
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| probe))
-            })
-            .expect("open the probe window");
+        let (handle, _) =
+            crate::test_window::open(cx, WindowOptions::default(), move |_, cx| cx.new(|_| probe));
         Rig {
             handle,
             motion,
@@ -776,11 +773,8 @@ impl SpecRig {
             motion: motion.clone(),
             specs: specs.clone(),
         };
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| probe))
-            })
-            .expect("open the probe window");
+        let (handle, _) =
+            crate::test_window::open(cx, WindowOptions::default(), move |_, cx| cx.new(|_| probe));
         SpecRig {
             handle,
             motion,
@@ -942,11 +936,8 @@ impl ValueRig {
             motion: motion.clone(),
             values: values.clone(),
         };
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| probe))
-            })
-            .expect("open the probe window");
+        let (handle, _) =
+            crate::test_window::open(cx, WindowOptions::default(), move |_, cx| cx.new(|_| probe));
         ValueRig {
             handle,
             motion,
@@ -1455,11 +1446,8 @@ impl FollowRig {
             target: target.clone(),
             out: out.clone(),
         };
-        let (handle, _) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| probe))
-            })
-            .expect("open the probe window");
+        let (handle, _) =
+            crate::test_window::open(cx, WindowOptions::default(), move |_, cx| cx.new(|_| probe));
         FollowRig {
             handle,
             follow,
