@@ -28,7 +28,9 @@ use crate::{EditOrigin, IndexFile, NoteVault, VaultConfig, DEFAULT_INBOX_PATH};
 pub struct WorkspaceEntry {
     /// The folder, as the user wrote it: relative, `~/...` or absolute.
     pub path: PathBuf,
-    /// When the Workspace was added.
+    /// When the Workspace was added. A hand-written entry without it reads
+    /// as the Unix epoch.
+    #[serde(default = "unknown_created")]
     pub created: DateTime<Utc>,
     /// Folder for quick notes, as written. `None` means the vault root.
     #[serde(default)]
@@ -180,5 +182,22 @@ impl Workspace {
         let config = VaultConfig::new(self.root.clone(), self.index_file(cache_dir), origin)
             .with_inbox(self.inbox.clone());
         NoteVault::new(config).await
+    }
+}
+
+/// The `created` of an entry that does not record one: the Unix epoch.
+fn unknown_created() -> DateTime<Utc> {
+    DateTime::UNIX_EPOCH
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_without_created_reads_as_the_unix_epoch() {
+        let entry: WorkspaceEntry = toml::from_str("path = \"~/Documents/Notes\"\n").unwrap();
+        assert_eq!(entry.path, PathBuf::from("~/Documents/Notes"));
+        assert_eq!(entry.created, DateTime::UNIX_EPOCH);
     }
 }
