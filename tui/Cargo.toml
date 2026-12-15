@@ -21,7 +21,7 @@ path = "src/lib.rs"
 # breaking change released as a patch) broke `cargo package` of the 0.22.1
 # tarball and stalled release-plz. release-plz's `upgrade_requirement` preserves
 # the `=` when it rewrites this line on each core release.
-kimun_core = { path = "../core", version = "=0.12.0" }
+kimun_core = { path = "../core", version = "=0.13.0" }
 
 clap = { version = "4", features = ["derive"] }
 color-eyre = "0.6.5"

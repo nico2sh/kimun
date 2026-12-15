@@ -45,6 +45,11 @@ vault.create_note(&path, "# Ideas\n").await?;
 let results = vault.search_notes("ideas").await?;
 ```
 
+Two principles shape the API:
+
+- **The filesystem is the source of truth.** The index is a rebuildable cache; search, backlinks, and suggestions are served from SQLite, but the Markdown files always win.
+- **`VaultPath` everywhere.** All vault-internal paths use `VaultPath` — lowercase, `/`-separated, OS-agnostic. Raw `PathBuf` appears only for configuration values such as the workspace root.
+
 ### Any executor
 
 Core runs on any async executor. It needs no tokio runtime: tokio, smol, gpui's own executor or a plain `futures_executor::block_on` all work. Core does its file and SQLite work on its own thread pool.
@@ -87,11 +92,6 @@ registry.resolve_against(&config_dir);
 let vault = registry.current_workspace().unwrap()?.open(&cache_dir, EditOrigin::Person).await?;
 ```
 
-Two principles shape the API:
-
-- **The filesystem is the source of truth.** The index is a rebuildable cache; search, backlinks, and suggestions are served from SQLite, but the Markdown files always win.
-- **`VaultPath` everywhere.** All vault-internal paths use `VaultPath` — lowercase, `/`-separated, OS-agnostic. Raw `PathBuf` appears only for configuration values such as the workspace root.
-
 ## Key Types
 
 ### `NoteVault`
@@ -117,7 +117,7 @@ Mutating operations take per-note async locks internally, so concurrent in-proce
 
 ### `nfs` — Filesystem Abstraction
 
-The only module that touches the OS filesystem directly; everything else goes through it.
+The module for file work inside a vault, addressed by `VaultPath`. The `system` module does the file work on the host: the app's own directories, path resolution and moves across volumes. These two modules are the only ones that touch the OS filesystem directly.
 
 - **`VaultPath`** — a vault-relative path (always uses `/` as separator). Use this instead of raw `PathBuf` for all vault operations.
 - **`NoteEntryData`** — a note (Markdown file) at a `VaultPath`; browse and listing methods return it paired with `NoteContentData`.
@@ -138,7 +138,7 @@ The resolution strategy:
 2. For each lowercase component, scan the parent directory for a case-insensitive match.
 3. If a match exists, use the on-disk name for that component; otherwise use the lowercase name (for new files/directories being created).
 
-This is implemented in `nfs::resolve_path_on_disk` (async) and `nfs::resolve_path_on_disk_sync`, which are used internally by all file operations.
+Every file operation of the library does this resolution internally. A caller does not call it.
 
 > **Recommendation:** Create files and directories through the Kimun library or app rather than directly on the filesystem. Kimun will most likely resolve externally created files with uppercase names correctly, but using the app ensures paths are normalised from the start and avoids any potential cross-platform inconsistencies.
 
@@ -152,12 +152,13 @@ Pure content extraction, no I/O: `NoteDetails` (title, metadata), `ContentChunk`
 
 | Prefix (long / short) | Filters by |
 | --- | --- |
-| `in:` / `@` | breadcrumb (path segment / parent directory) |
+| `in:` / `@` | any path segment or heading |
 | `name:` / `=` | filename |
 | `pt:` / `/` | full path |
 | `lb:` / `#` | label |
 | `lk:` / `<` | backlinks (notes linking *to* the target) |
 | `fwd:` / `>` | forward links (notes the target links *to*) |
+| `prop:` / `%` | frontmatter property: `%due` (has it) or `%due<2027-01-01` (`=`, `!=`, `<`, `<=`, `>`, `>=`) |
 | `or:` / `^` | order directive (`or:title`, `^file`, …) |
 
 Any prefix can be negated with a leading `-` (`-#draft`), and values can be quoted with `"` or `'` to include whitespace (`="my note"`). See the [`SearchTerms` docs](https://docs.rs/kimun_core/latest/kimun_core/struct.SearchTerms.html) for the full grammar.
@@ -170,5 +171,5 @@ Any prefix can be negated with a leading `-` (`-#draft`), and values can be quot
 
 ## Notes
 
-- The caller names the index file, for example with `IndexFile::in_dir`. The library creates it on first use. It is a cache and can be deleted at any time
+- The caller names the index file, for example with `IndexFile::in_dir`. The library creates it on first use. It is a cache. You can delete it when no vault has it open
 - Notes must be Markdown files; other files are treated as attachments
