@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use kimun_core::workspace::RegistryError;
+use kimun_core::workspace::{RegistryError, WorkspaceRegistry};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -352,11 +352,20 @@ impl PreferencesScreen {
     /// workspace change. Refused: the section shows why, and nothing
     /// changes.
     fn write_workspace_edit(&mut self, edit: &WorkspaceEdit) -> Option<EditOutcome> {
+        self.write_registry_change(|r| edit.apply(r))
+    }
+
+    /// [`Self::write_workspace_edit`] for a `change` that is more than one
+    /// [`WorkspaceEdit`].
+    fn write_registry_change(
+        &mut self,
+        change: impl FnOnce(&mut WorkspaceRegistry) -> Result<EditOutcome, RegistryError>,
+    ) -> Option<EditOutcome> {
         let written = self
             .settings
             .write()
             .expect("settings lock poisoned")
-            .update_registry(|r| edit.apply(r));
+            .update_registry(change);
         match written {
             Ok(out) => {
                 let s = self.settings.read().expect("settings lock poisoned");
@@ -377,11 +386,42 @@ impl PreferencesScreen {
     /// Delete workspace `name`: the entry first, then its Index, History and
     /// Session files, outside the settings lock, since a delete can wait on
     /// a handle another process holds.
+    ///
+    /// The current workspace is this copy's own, the one the app has open,
+    /// and not the pointer on disk: the CLI or the GUI can move that. The
+    /// open workspace is refused, with the GUI's message. A workspace that
+    /// only the disk pointer names is deleted, and the disk pointer moves to
+    /// this copy's workspace.
     fn delete_workspace(&mut self, name: &str) {
+        let own = self
+            .settings
+            .read()
+            .expect("settings lock poisoned")
+            .registry()
+            .current_name()
+            .map(str::to_string);
+        if own.as_deref() == Some(name) {
+            let refused = RegistryError::IsCurrent {
+                name: name.to_string(),
+            };
+            self.workspaces_section
+                .set_error(format!("{refused} Switch to another one first."));
+            return;
+        }
         let edit = WorkspaceEdit::Delete {
             name: name.to_string(),
         };
-        let Some((removed, entry)) = self.write_workspace_edit(&edit).and_then(|out| out.removed)
+        let change = |r: &mut WorkspaceRegistry| {
+            if r.current_name_raw() == name
+                && let Some(own) = own.as_deref()
+            {
+                r.switch(own)?;
+            }
+            edit.apply(r)
+        };
+        let Some((removed, entry)) = self
+            .write_registry_change(change)
+            .and_then(|out| out.removed)
         else {
             return;
         };
@@ -2017,6 +2057,55 @@ mod settings_screen_tests {
             !screen.changed(),
             "Save and Discard see no workspace change"
         );
+    }
+
+    /// Delete the row of workspace `name` through the section: `d`, then `y`.
+    fn delete_through_the_section(screen: &mut PreferencesScreen, name: &str, tx: &AppTx) {
+        select(screen, name, tx);
+        screen.handle_input(&key(KeyCode::Char('d')), tx);
+        screen.handle_input(&key(KeyCode::Char('y')), tx);
+    }
+
+    /// Another app (the CLI, the GUI) points the disk at workspace `name`.
+    fn another_app_switches_to(dir: &tempfile::TempDir, name: &str) {
+        on_disk(dir).switch_workspace(name).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_open_workspace_is_refused_when_the_disk_points_elsewhere() {
+        let (tx, _rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = settings_on_disk(&dir);
+        let mut screen = workspaces_screen(settings);
+        another_app_switches_to(&dir, "b");
+
+        delete_through_the_section(&mut screen, "a", &tx);
+
+        assert_eq!(
+            screen.workspaces_section.error(),
+            Some("Workspace 'a' is the current workspace. Switch to another one first.")
+        );
+        assert!(on_disk(&dir).registry().contains("a"));
+        assert!(screen.settings.read().unwrap().registry().contains("a"));
+    }
+
+    #[tokio::test]
+    async fn a_workspace_current_only_on_disk_is_deleted() {
+        let (tx, _rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = settings_on_disk(&dir);
+        let mut screen = workspaces_screen(settings);
+        another_app_switches_to(&dir, "b");
+
+        delete_through_the_section(&mut screen, "b", &tx);
+
+        assert_eq!(screen.workspaces_section.error(), None);
+        let disk = on_disk(&dir);
+        assert!(!disk.registry().contains("b"));
+        assert_eq!(disk.registry().current_name(), Some("a"));
+        let own = screen.settings.read().unwrap();
+        assert!(!own.registry().contains("b"));
+        assert_eq!(own.registry().current_name(), Some("a"));
     }
 
     #[tokio::test]
