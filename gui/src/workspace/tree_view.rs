@@ -136,8 +136,22 @@ pub(crate) fn group_divider_id(n: usize) -> SharedString {
     format!("group-divider-{n}").into()
 }
 
-/// Window background around each leaf's border.
-pub(super) const LEAF_MARGIN: Pixels = px(4.);
+/// Window background around each leaf's border. Two leaves side by side
+/// show both margins and the [`GAP`] between them, so this is half the
+/// space a leaf keeps from the window's edge; [`TREE_MARGIN`] is the other
+/// half there.
+pub(super) const LEAF_MARGIN: Pixels = px(2.);
+
+/// Window background around the whole layout tree, inside the rail and
+/// under the title bar. With [`LEAF_MARGIN`] it makes a leaf's distance
+/// from the window's edge about the same as its distance from a neighbour.
+const TREE_MARGIN: Pixels = px(TREE_MARGIN_PX);
+/// The element id of the tree's area, inside [`TREE_MARGIN`]: where the
+/// leaves lie and a zoom rectangle moves to. `layout-tree` is the whole
+/// place beside the rail, the margin included.
+pub(super) const TREE_AREA_ID: &str = "layout-tree-area";
+/// [`TREE_MARGIN`] as a number of px.
+pub(super) const TREE_MARGIN_PX: f32 = 2.;
 
 /// Space between a slot header (or the border) and the view under it.
 const CONTENT_PADDING: Pixels = px(8.);
@@ -497,7 +511,8 @@ impl Workspace {
         self.area_beside_rail(window, rail)
     }
 
-    /// The window less the title bar and less a rail `rail` px thick.
+    /// The window less the title bar, less a rail `rail` px thick and less
+    /// the [`TREE_MARGIN`] on each side.
     fn area_beside_rail(&self, window: &Window, rail: f64) -> (f64, f64) {
         let viewport = window.viewport_size();
         let (across, down) = if self.rail.horizontal() {
@@ -505,28 +520,43 @@ impl Workspace {
         } else {
             (rail, 0.0)
         };
+        let margin = 2.0 * f64::from(f32::from(TREE_MARGIN));
         (
-            (f64::from(viewport.width) - across).max(0.0),
-            (f64::from(viewport.height) - self.title_bar_height.get() - down).max(0.0),
+            (f64::from(viewport.width) - across - margin).max(0.0),
+            (f64::from(viewport.height) - self.title_bar_height.get() - down - margin).max(0.0),
         )
     }
 
-    /// The frame of the layout tree: it fills what the rail leaves, in
-    /// whichever direction the body runs.
-    fn tree_frame(&self) -> impl IntoElement + ParentElement {
+    /// The frame of the layout tree, holding `children`: it fills what the
+    /// rail leaves, in whichever direction the body runs, less the
+    /// [`TREE_MARGIN`] around it. The margin sits outside the inner frame,
+    /// so the inner frame's bounds are the tree's area: the zoom
+    /// rectangle's, and what [`Self::tree_area`] measures.
+    fn tree_frame(&self, children: impl IntoIterator<Item = AnyElement>) -> AnyElement {
         let horizontal = self.rail.horizontal();
-        div()
-            .id("layout-tree")
+        let frame = div()
+            .id(TREE_AREA_ID)
             .test_support()
             .relative()
             .flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .when(horizontal, |frame| frame.w_full())
-            .when(!horizontal, |frame| frame.h_full())
             // The area a zoom rectangle moves to.
             .child(self.zoom_probe(None))
+            .children(children);
+        div()
+            .id("layout-tree")
+            .test_support()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .p(TREE_MARGIN)
+            .when(horizontal, |margin| margin.w_full())
+            .when(!horizontal, |margin| margin.h_full())
+            .child(frame)
+            .into_any_element()
     }
 
     /// Which leaves the window has room for (ADR-0052 §6, Ruling 12):
@@ -730,7 +760,7 @@ impl Workspace {
             .and_then(|(leaf, view)| self.render_zoomed_view(leaf, view, window, rem, cx));
         // At rest, the zoomed view alone: no arrangement under it.
         if let ZoomDraw::Rest(_) = draw {
-            return self.tree_frame().children(zoomed).into_any_element();
+            return self.tree_frame(zoomed);
         }
         let shape = self.layout.shape();
         let tree = self
@@ -751,7 +781,7 @@ impl Workspace {
                     .into_any_element()
             });
         let ZoomDraw::Moving { frame, .. } = draw else {
-            return self.tree_frame().child(tree).into_any_element();
+            return self.tree_frame([tree]);
         };
         // A zoom moves (ADR-0060, amendment of 2026-12-06): the arrangement
         // fades under the zoomed view and takes no pointer input.
@@ -763,10 +793,7 @@ impl Workspace {
             .faded(1.0 - frame)
             .child(tree)
             .covered_while(true);
-        self.tree_frame()
-            .child(under)
-            .children(zoomed)
-            .into_any_element()
+        self.tree_frame(std::iter::once(under.into_any_element()).chain(zoomed))
     }
 
     /// The ghosts at nesting depth `depth` that stand among `ids` (the

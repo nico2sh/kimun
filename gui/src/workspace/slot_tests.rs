@@ -15,7 +15,7 @@ use kimun_notes::logic::view_registry;
 use kimun_notes::settings::gui::GuiSettings;
 
 use super::start_tests::chords;
-use super::tests::{HEIGHT, Shell, close, gui, open_shell, saved, temp_config};
+use super::tests::{EDGE, HEIGHT, Shell, TREE_HEIGHT, close, gui, open_shell, saved, temp_config};
 use super::{LayoutStore, rail_cell_id, slot_id};
 use crate::shell_tree;
 
@@ -112,13 +112,13 @@ fn default_window_has_left_files_slot_editor_and_empty_right_slot(cx: &mut TestA
         let rail = window.find("rail").bounds();
         let files = window.find(slot_id(DrawerView::Files)).bounds();
         let editor = window.find("editor-panel").bounds();
-        assert!(close(files.left(), f32::from(rail.right())));
+        assert!(close(files.left(), f32::from(rail.right()) + EDGE));
         assert!(close(editor.left(), f32::from(files.right()) + 1.));
-        assert!(close(editor.right(), 1000.));
-        assert!(close(files.size.height, HEIGHT));
-        // 0.2 : 0.6 of the 952px right of the rail, the empty right
+        assert!(close(editor.right(), 1000. - EDGE));
+        assert!(close(files.size.height, TREE_HEIGHT));
+        // 0.2 : 0.6 of the 948px right of the rail, the empty right
         // slot's share given back.
-        assert!(close(files.size.width, 951. * 0.25), "{files:?}");
+        assert!(close(files.size.width, 947. * 0.25), "{files:?}");
         assert_eq!(window.find("slot-files").label(), Some("Files"));
     })
     .unwrap();
@@ -146,7 +146,7 @@ fn showing_find_replaces_files_in_a_shared_slot(cx: &mut TestAppContext) {
         let find = window.find(slot_id(DrawerView::Find)).bounds();
         assert!(close(
             find.left(),
-            f32::from(window.find("rail").bounds().right())
+            f32::from(window.find("rail").bounds().right()) + EDGE
         ));
         let layout = &shell.workspace.read(cx).layout;
         assert_eq!(layout.shown(left), Some(DrawerView::Find));
@@ -201,7 +201,7 @@ fn rail_click_shows_view_in_its_slot(cx: &mut TestAppContext) {
         let editor = window.find("editor-panel").bounds();
         let outline = window.find(slot_id(DrawerView::Outline)).bounds();
         assert!(close(outline.left(), f32::from(editor.right()) + 1.));
-        assert!(close(outline.right(), 1200.));
+        assert!(close(outline.right(), 1200. - EDGE));
         assert_eq!(shell.focused(cx), Panel::Drawer(Side::Right));
         assert_eq!(
             window.find(slot_id(DrawerView::Outline)).focused(),
@@ -224,7 +224,10 @@ fn rail_click_shows_view_in_its_slot(cx: &mut TestAppContext) {
         window.click(rail_cell_id(DrawerView::Outline), cx);
         window.render_frame(cx);
         assert!(window.try_find(slot_id(DrawerView::Outline)).is_none());
-        assert!(close(window.find("editor-panel").bounds().right(), 1200.));
+        assert!(close(
+            window.find("editor-panel").bounds().right(),
+            1200. - EDGE
+        ));
         assert_eq!(shell.focused(cx), Panel::Rail);
         assert_eq!(saved_placed(&path)[1], [DrawerView::Outline]);
         assert_eq!(saved_shown(&path)[1], None);
@@ -266,7 +269,10 @@ fn toggle_right_side_with_no_view_asks_which_to_show(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(shell.workspace.read(cx).side_chooser_views(cx).is_none());
         assert!(shell.shown_on(Side::Right, cx).is_empty());
-        assert!(close(window.find("editor-panel").bounds().right(), 1000.));
+        assert!(close(
+            window.find("editor-panel").bounds().right(),
+            1000. - EDGE
+        ));
         assert_eq!(shell.focused(cx), Panel::Editor);
         window.input("x", cx);
         assert_eq!(shell.text(cx), "xabc");
@@ -288,14 +294,17 @@ fn toggle_right_side_with_no_view_asks_which_to_show(cx: &mut TestAppContext) {
         let bounds = window.find(slot_id(shown[0])).bounds();
         let editor = window.find("editor-panel").bounds();
         assert!(close(bounds.left(), f32::from(editor.right()) + 1.));
-        assert!(close(bounds.right(), 1000.));
+        assert!(close(bounds.right(), 1000. - EDGE));
         assert_eq!(saved_placed(&path)[1], shown);
 
         // Again: hidden, the editor gets the width back.
         window.press("alt-r", cx);
         window.render_frame(cx);
         assert!(shell.shown_on(Side::Right, cx).is_empty());
-        assert!(close(window.find("editor-panel").bounds().right(), 1000.));
+        assert!(close(
+            window.find("editor-panel").bounds().right(),
+            1000. - EDGE
+        ));
         assert_eq!(shell.focused(cx), Panel::Editor);
 
         // Again: the remembered view comes back, no chooser.
@@ -332,8 +341,11 @@ fn toggling_left_side_off_and_on_restores_the_shown_view(cx: &mut TestAppContext
         assert!(window.try_find(slot_id(DrawerView::Tags)).is_none());
         let rail = window.find("rail").bounds();
         let editor = window.find("editor-panel").bounds();
-        assert!(close(editor.left(), f32::from(rail.right())));
-        assert!(close(editor.size.width, 1000. - f32::from(rail.size.width)));
+        assert!(close(editor.left(), f32::from(rail.right()) + EDGE));
+        assert!(close(
+            editor.size.width,
+            1000. - f32::from(rail.size.width) - 2. * EDGE
+        ));
         assert_eq!(shell.focused(cx), Panel::Editor);
         assert_eq!(shell.text(cx), "abc");
         assert_eq!(
@@ -392,7 +404,7 @@ fn views_move_between_slots_and_persist(cx: &mut TestAppContext) {
         );
         let editor = window.find("editor-panel").bounds();
         let rail = window.find("rail").bounds();
-        assert!(close(editor.left(), f32::from(rail.right())));
+        assert!(close(editor.left(), f32::from(rail.right()) + EDGE));
         assert_eq!(saved_placed(&path), [vec![], vec![DrawerView::Files]]);
 
         // Nothing further right: handled, nothing moves.
@@ -527,9 +539,9 @@ fn a_slot_splits_and_closes(cx: &mut TestAppContext) {
         assert_eq!(window.find(slot_id(DrawerView::Find)).focused(), Some(true));
         let top = window.find(slot_id(DrawerView::Files)).bounds();
         let bottom = window.find(slot_id(DrawerView::Find)).bounds();
-        assert!(close(top.size.height, (HEIGHT - 1.) / 2.));
+        assert!(close(top.size.height, (TREE_HEIGHT - 1.) / 2.));
         assert!(close(bottom.top(), f32::from(top.bottom()) + 1.));
-        assert!(close(bottom.bottom(), HEIGHT));
+        assert!(close(bottom.bottom(), HEIGHT - EDGE));
         assert!(close(bottom.left(), f32::from(top.left())));
         assert_eq!(
             saved_placed(&path),
@@ -544,7 +556,7 @@ fn a_slot_splits_and_closes(cx: &mut TestAppContext) {
         assert_eq!(shell.shown_on(Side::Left, cx), [DrawerView::Files]);
         assert!(close(
             window.find(slot_id(DrawerView::Files)).bounds().size.height,
-            HEIGHT
+            TREE_HEIGHT
         ));
         assert_eq!(shell.focus(cx), Focus::Leaf(Leaf::Slot(left)));
         assert_eq!(
@@ -611,7 +623,7 @@ fn the_swap_chords_trade_stacked_views(cx: &mut TestAppContext) {
         );
         // Each slot keeps its size: Find is now the 30% top slot.
         let find = window.find(slot_id(DrawerView::Find)).bounds();
-        assert!(close(find.size.height, (HEIGHT - 1.) * 0.3));
+        assert!(close(find.size.height, (TREE_HEIGHT - 1.) * 0.3));
         assert_eq!(
             saved_placed(&path),
             [vec![DrawerView::Find], vec![DrawerView::Files]]
@@ -751,15 +763,16 @@ fn the_saved_layout_is_restored_and_a_bad_one_falls_back(cx: &mut TestAppContext
     let shell = open_shell(cx, 1248., &gui(layout), "", false, LayoutStore::Off);
     cx.update_window(shell.handle, |_, window, cx| {
         window.render_frame(cx);
-        // 1200px right of the rail less two 1px gaps: 299.5 / 599 / 299.5.
+        // 1196px inside the tree's margin less two 1px gaps: 298.5 / 597 /
+        // 298.5.
         let files = window.find(slot_id(DrawerView::Files)).bounds();
         let tags = window.find(slot_id(DrawerView::Tags)).bounds();
         let outline = window.find(slot_id(DrawerView::Outline)).bounds();
-        assert!(close(files.size.width, 299.5), "{files:?}");
-        assert!(close(files.size.height, (HEIGHT - 1.) * 0.3));
-        assert!(close(tags.top(), (HEIGHT - 1.) * 0.3 + 1.));
-        assert!(close(outline.size.width, 299.5));
-        assert!(close(outline.right(), 1248.));
+        assert!(close(files.size.width, 298.5), "{files:?}");
+        assert!(close(files.size.height, (TREE_HEIGHT - 1.) * 0.3));
+        assert!(close(tags.top(), EDGE + (TREE_HEIGHT - 1.) * 0.3 + 1.));
+        assert!(close(outline.size.width, 298.5));
+        assert!(close(outline.right(), 1248. - EDGE));
         assert_eq!(shell.focused(cx), Panel::Editor);
     })
     .unwrap();
@@ -830,7 +843,7 @@ fn the_rail_hides_and_shows_one_view_of_a_stacked_pair(cx: &mut TestAppContext) 
         assert_eq!(shell.focus(cx), Focus::Leaf(Leaf::Slot(find_s)));
         assert!(close(
             gpui_kit::px(height(window, cx, DrawerView::Find)),
-            HEIGHT
+            TREE_HEIGHT
         ));
         assert_eq!(window.find(slot_id(DrawerView::Find)).focused(), Some(true));
         assert_eq!(
@@ -843,7 +856,7 @@ fn the_rail_hides_and_shows_one_view_of_a_stacked_pair(cx: &mut TestAppContext) 
         window.click(rail_cell_id(DrawerView::Files), cx);
         assert!(close(
             gpui_kit::px(height(window, cx, DrawerView::Files)),
-            (HEIGHT - 1.) * 0.3
+            (TREE_HEIGHT - 1.) * 0.3
         ));
         assert_eq!(shell.focus(cx), Focus::Leaf(Leaf::Slot(files_s)));
 
@@ -855,7 +868,7 @@ fn the_rail_hides_and_shows_one_view_of_a_stacked_pair(cx: &mut TestAppContext) 
         window.click(rail_cell_id(DrawerView::Tags), cx);
         assert!(close(
             gpui_kit::px(height(window, cx, DrawerView::Outline)),
-            (HEIGHT - 1.) * 0.6
+            (TREE_HEIGHT - 1.) * 0.6
         ));
         assert_eq!(shell.focus(cx), Focus::Leaf(Leaf::Slot(tags_s)));
 
@@ -864,7 +877,10 @@ fn the_rail_hides_and_shows_one_view_of_a_stacked_pair(cx: &mut TestAppContext) 
         window.click(rail_cell_id(DrawerView::Tags), cx);
         window.render_frame(cx);
         assert!(shell.shown_on(Side::Right, cx).is_empty());
-        assert!(close(window.find("editor-panel").bounds().right(), 1200.));
+        assert!(close(
+            window.find("editor-panel").bounds().right(),
+            1200. - EDGE
+        ));
         assert_eq!(shell.focused(cx), Panel::Rail);
         // Hidden on the left too, for the reopen below.
         window.click(rail_cell_id(DrawerView::Find), cx);
@@ -891,9 +907,9 @@ fn the_rail_hides_and_shows_one_view_of_a_stacked_pair(cx: &mut TestAppContext) 
         );
         window.render_frame(cx);
         let files = window.find(slot_id(DrawerView::Files)).bounds();
-        assert!(close(files.size.height, (HEIGHT - 1.) * 0.3));
+        assert!(close(files.size.height, (TREE_HEIGHT - 1.) * 0.3));
         let outline = window.find(slot_id(DrawerView::Outline)).bounds();
-        assert!(close(outline.size.height, (HEIGHT - 1.) * 0.6));
+        assert!(close(outline.size.height, (TREE_HEIGHT - 1.) * 0.6));
     })
     .unwrap();
 }
@@ -929,7 +945,7 @@ fn closing_right_after_a_split_closes_the_new_slot(cx: &mut TestAppContext) {
         );
         assert!(close(
             window.find(slot_id(DrawerView::Files)).bounds().size.height,
-            HEIGHT
+            TREE_HEIGHT
         ));
         assert_eq!(shell.focused(cx), Panel::Drawer(Side::Left));
     })
@@ -1084,8 +1100,9 @@ fn dragging_a_divider_changes_the_two_neighbours_only(cx: &mut TestAppContext) {
         let files = width(window, slot_id(DrawerView::Files));
         let editor = f32::from(window.find("editor-panel").bounds().size.width);
         let outline = width(window, slot_id(DrawerView::Outline));
-        // 0.2 : 0.6 : 0.2 of the 950px left by the rail and two gaps.
-        assert!((files - 190.).abs() < 0.5, "{files}");
+        // 0.2 : 0.6 : 0.2 of the 946px left by the rail, the tree's
+        // margin and two gaps.
+        assert!((files - 946. * 0.2).abs() < 0.5, "{files}");
         assert!(window.try_find("divider-slot-0").is_some());
         let from = window.find("divider-slot-0").bounds().center();
         window.drag(
@@ -1108,7 +1125,7 @@ fn dragging_a_divider_changes_the_two_neighbours_only(cx: &mut TestAppContext) {
         assert_eq!(w.len(), 3);
         assert!(near(w[0] + w[1], 0.8), "{w:?}");
         assert!(near(w[2], 0.2), "{w:?}");
-        assert!(near(w[0], 290. / 950.), "{w:?}");
+        assert!(near(w[0], (946. * 0.2 + 100.) / 946.), "{w:?}");
         assert!(!shell.workspace.read(cx).resizing);
     })
     .unwrap();
@@ -1142,7 +1159,7 @@ fn restart_restores_dragged_weights_and_placements(cx: &mut TestAppContext) {
             f32::from(window.find(slot_id(DrawerView::Find)).bounds().size.width)
         })
         .unwrap();
-    assert!((before - (951. * 0.25 + 150.)).abs() < 1.0, "{before}");
+    assert!((before - (947. * 0.25 + 150.)).abs() < 1.0, "{before}");
     let again = open_shell(cx, 1000., &saved(&path), "", false, LayoutStore::Off);
     cx.update_window(again.handle, |_, window, cx| {
         window.render_frame(cx);
@@ -1184,20 +1201,20 @@ fn grow_and_shrink_resize_the_focused_leaf(cx: &mut TestAppContext) {
             f32::from(window.find(slot_id(DrawerView::Files)).bounds().size.width)
         };
         window.render_frame(cx);
-        // FILES: 0.25 of the pair (FILES + editor, 951px).
+        // FILES: 0.25 of the pair (FILES + editor, 947px).
         window.press("alt-left", cx);
         window.render_frame(cx);
         assert_eq!(shell.focused(cx), Panel::Drawer(Side::Left));
         leader(window, "l", cx);
         assert!(
-            (files(window) - 951. * 0.30).abs() < 0.5,
+            (files(window) - 947. * 0.30).abs() < 0.5,
             "{}",
             files(window)
         );
         assert!(near(top_weights(&saved_tree(&path))[0], 0.8 * 0.30));
         leader(window, "h", cx);
         assert!(
-            (files(window) - 951. * 0.25).abs() < 0.5,
+            (files(window) - 947. * 0.25).abs() < 0.5,
             "{}",
             files(window)
         );
@@ -1209,7 +1226,7 @@ fn grow_and_shrink_resize_the_focused_leaf(cx: &mut TestAppContext) {
         assert_eq!(shell.focused(cx), Panel::Editor);
         leader(window, "l", cx);
         assert!(
-            (files(window) - 951. * 0.20).abs() < 0.5,
+            (files(window) - 947. * 0.20).abs() < 0.5,
             "{}",
             files(window)
         );
@@ -1500,7 +1517,7 @@ fn a_divider_move_does_not_save_until_the_drag_ends(cx: &mut TestAppContext) {
         assert!(!shell.workspace.read(cx).resizing);
         let w = top_weights(&saved_tree(&path));
         assert!(
-            near(w[0], 0.8 * (f64::from(files.size.width) + 50.) / 951.),
+            near(w[0], 0.8 * (f64::from(files.size.width) + 50.) / 947.),
             "{w:?}"
         );
     })
@@ -1546,7 +1563,7 @@ fn split_slot_right_places_the_pick_beside_the_focused_one(cx: &mut TestAppConte
         assert!(close(beside.left(), f32::from(files.right()) + 1.));
         assert!(close(beside.top(), f32::from(files.top())));
         assert!(close(beside.size.height, f32::from(files.size.height)));
-        assert!(close(beside.size.height, HEIGHT));
+        assert!(close(beside.size.height, TREE_HEIGHT));
         // FILES gave up width to it.
         assert!(files.size.width < width, "{files:?} {width:?}");
         assert_eq!(
@@ -1606,7 +1623,7 @@ fn close_slot_merges_views_and_focuses_the_absorber(cx: &mut TestAppContext) {
         );
         assert!(close(
             window.find(slot_id(DrawerView::Files)).bounds().size.height,
-            HEIGHT
+            TREE_HEIGHT
         ));
 
         // The upper slot of a stack closes into the lower one too.
@@ -1836,7 +1853,7 @@ fn narrow_window_collapses_trailing_slots_not_the_editor(cx: &mut TestAppContext
         let files = window.find(slot_id(DrawerView::Files)).bounds();
         let editor = window.find("editor-panel").bounds();
         assert!(close(editor.left(), f32::from(files.right()) + 1.));
-        assert!(close(editor.right(), 608.), "editor {editor:?}");
+        assert!(close(editor.right(), 608. - EDGE), "editor {editor:?}");
     })
     .unwrap();
     // 352 px = 22 rem < 10 + 20: FILES goes too; the editor stays.
@@ -1846,8 +1863,8 @@ fn narrow_window_collapses_trailing_slots_not_the_editor(cx: &mut TestAppContext
         assert!(window.try_find(slot_id(DrawerView::Outline)).is_none());
         assert!(window.try_find(slot_id(DrawerView::Files)).is_none());
         let editor = window.find("editor-panel").bounds();
-        assert!(close(editor.left(), 48.), "editor {editor:?}");
-        assert!(close(editor.right(), 400.), "editor {editor:?}");
+        assert!(close(editor.left(), 48. + EDGE), "editor {editor:?}");
+        assert!(close(editor.right(), 400. - EDGE), "editor {editor:?}");
     })
     .unwrap();
 }
@@ -1884,8 +1901,14 @@ fn editor_group_subtree_never_collapses(cx: &mut TestAppContext) {
                 "{width}"
             );
             let editor = window.find("editor-panel").bounds();
-            assert!(close(editor.left(), 48.), "{width}: editor {editor:?}");
-            assert!(close(editor.right(), width), "{width}: editor {editor:?}");
+            assert!(
+                close(editor.left(), 48. + EDGE),
+                "{width}: editor {editor:?}"
+            );
+            assert!(
+                close(editor.right(), width - EDGE),
+                "{width}: editor {editor:?}"
+            );
             let fit = shell.workspace.read(cx).fit(window);
             assert!(
                 fit.rects

@@ -696,10 +696,10 @@ fn every_group_draws_its_own_note_side_by_side(cx: &mut TestAppContext) {
         f32::from(left.size.height),
         f32::from(right.size.height)
     ));
-    // The Panel's margin (4) and border (1) on each side.
+    // The Panel's margin (2) and border (1) on each side.
     assert!(close(
         f32::from(left.size.width + right.size.width) + 1.0,
-        f32::from(panel.size.width) - 10.0
+        f32::from(panel.size.width) - 6.0
     ));
     assert!(started.drawn(group_divider_id(0), cx));
 

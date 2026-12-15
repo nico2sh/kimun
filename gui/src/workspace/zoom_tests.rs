@@ -15,7 +15,7 @@ use kimun_notes::settings::gui::GuiSettings;
 use kimun_core::nfs::VaultPath;
 
 use super::start_tests::{chords, drive, open_started, runtime, vault_start};
-use super::tests::{HEIGHT, Shell, close, gui, open_shell, temp_config};
+use super::tests::{EDGE, HEIGHT, Shell, TREE_HEIGHT, close, gui, open_shell, temp_config};
 use super::{LayoutStore, Workspace, slot_id};
 use crate::startup::FirstNote;
 use crate::status_row;
@@ -94,13 +94,19 @@ fn toggle_zoom_covers_everything_right_of_the_rail_and_keeps_footer(cx: &mut Tes
         let rail = window.find("rail").bounds();
         let files = window.find(slot_id(DrawerView::Files)).bounds();
         let footer = window.find(status_row::ROW_ID).bounds();
-        assert!(close(files.left(), f32::from(rail.right())), "{files:?}");
-        assert!(close(files.right(), 1000.), "{files:?}");
-        assert!(close(files.top(), 0.), "{files:?}");
-        assert!(close(footer.left(), f32::from(rail.right())), "{footer:?}");
-        assert!(close(footer.right(), 1000.), "{footer:?}");
+        assert!(
+            close(files.left(), f32::from(rail.right()) + EDGE),
+            "{files:?}"
+        );
+        assert!(close(files.right(), 1000. - EDGE), "{files:?}");
+        assert!(close(files.top(), EDGE), "{files:?}");
+        assert!(
+            close(footer.left(), f32::from(rail.right()) + EDGE),
+            "{footer:?}"
+        );
+        assert!(close(footer.right(), 1000. - EDGE), "{footer:?}");
         assert!(close(footer.top(), f32::from(files.bottom())), "{footer:?}");
-        assert!(close(footer.bottom(), HEIGHT), "{footer:?}");
+        assert!(close(footer.bottom(), HEIGHT - EDGE), "{footer:?}");
         assert!(window.try_find(slot_id(DrawerView::Outline)).is_none());
         assert!(window.try_find("editor-panel").is_none());
         assert!(window.try_find("divider-slot-0").is_none());
@@ -116,13 +122,17 @@ fn toggle_zoom_covers_everything_right_of_the_rail_and_keeps_footer(cx: &mut Tes
         window.render_frame(cx);
         assert_eq!(shell.zoomed(cx), Some(Leaf::Editor));
         let editor = window.find("editor-panel").bounds();
-        assert!(close(editor.left(), f32::from(rail.right())), "{editor:?}");
-        assert!(close(editor.right(), 1000.), "{editor:?}");
-        assert!(close(editor.size.height, HEIGHT), "{editor:?}");
+        assert!(
+            close(editor.left(), f32::from(rail.right()) + EDGE),
+            "{editor:?}"
+        );
+        assert!(close(editor.right(), 1000. - EDGE), "{editor:?}");
+        assert!(close(editor.size.height, TREE_HEIGHT), "{editor:?}");
         assert!(window.try_find(slot_id(DrawerView::Files)).is_none());
         assert!(window.try_find(slot_id(DrawerView::Outline)).is_none());
         let footer = window.find(status_row::ROW_ID).bounds();
-        // The editor's frame (margin + border) sits under its Footer.
+        // The editor's frame (the tree's margin, the leaf's and the
+        // border) sits under its Footer.
         assert!(close(footer.bottom(), HEIGHT - 5.), "{footer:?}");
         assert!(window.try_find(status_row::ZOOM_ID).is_some());
     })
@@ -713,7 +723,10 @@ fn zoom_on_a_group_shows_only_that_group(cx: &mut TestAppContext) {
         assert!(editor.read(cx).focus_handle(cx).is_focused(window));
         let panel = window.find("editor-panel").bounds();
         let rail = window.find("rail").bounds();
-        assert!(close(panel.left(), f32::from(rail.right())), "{panel:?}");
+        assert!(
+            close(panel.left(), f32::from(rail.right()) + EDGE),
+            "{panel:?}"
+        );
 
         window.press(ZOOM, cx);
         window.render_frame(cx);
